@@ -24,12 +24,7 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -39,30 +34,34 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
+import com.taowen.androidchangeresolution.DisplayDiagnostics.DrmConnector;
+import com.taowen.androidchangeresolution.DisplayDiagnostics.DrmMode;
+import com.taowen.androidchangeresolution.DisplayDiagnostics.QualcommConfig;
 
 public class MainActivity extends Activity implements DisplayManager.DisplayListener {
-    private static final String QUALCOMM_MODE_OVERRIDE_PROP = "vendor.display.hdmi_cfg_idx";
-    private static final String QTI_PROBE_ASSET = "native/arm64-v8a/qti-display-probe";
-    private static final String QTI_PROBE_FILE_NAME = "qti-display-probe";
-    private static final double REFRESH_MATCH_TOLERANCE_HZ = 0.5d;
-    private static final int ROOT_TIMEOUT_SECONDS = 30;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Map<Integer, Display.Mode> selectedModes = new HashMap<>();
+    private final Map<Integer, Integer> selectedDrmModes = new HashMap<>();
+
+    private final RootShell root = new RootShell();
+    private DisplayProbe probe;
+    private MediaTekDisplayController mediaTek;
+    private final QualcommDisplayController qualcomm = new QualcommDisplayController(root);
 
     private DisplayManager displayManager;
     private LinearLayout displayContainer;
     private TextView statusView;
-    private QualcommDiagnostics qualcommDiagnostics = QualcommDiagnostics.notProbed();
+    private DisplayDiagnostics qualcommDiagnostics = DisplayDiagnostics.notProbed();
+    private DisplayDiagnostics mediaTekDiagnostics = DisplayDiagnostics.notProbed();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        probe = new DisplayProbe(this, root);
+        mediaTek = new MediaTekDisplayController(root, probe::readDrm);
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         setContentView(createContentView());
         refreshDisplays("Ready");
@@ -94,6 +93,8 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
     @Override
     public void onDisplayRemoved(int displayId) {
         selectedModes.remove(displayId);
+        selectedDrmModes.remove(displayId);
+        mediaTekDiagnostics = DisplayDiagnostics.notProbed();
         refreshDisplays("Display removed: " + displayId);
     }
 
@@ -219,7 +220,18 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         addSectionLabel(panel, "Current mode");
         addKeyValue(panel, "Mode", formatMode(current));
 
-        addQualcommDiagnostics(panel, current);
+        if (isMediaTekDevice()) {
+            addMediaTekControls(panel, display);
+            return panel;
+        }
+
+        if (isQualcommDevice()) {
+            addDisplayDiagnostics(panel, current);
+        } else {
+            addSectionLabel(panel, "Android display control");
+            addKeyValue(panel, "Backend", "Root · Android preferred display mode");
+            addKeyValue(panel, "Apply", "Switches immediately; verifies the active mode.");
+        }
 
         addSectionLabel(panel, "Supported modes");
         RadioGroup modeGroup = new RadioGroup(this);
@@ -266,7 +278,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         return panel;
     }
 
-    private void addQualcommDiagnostics(LinearLayout panel, Display.Mode current) {
+    private void addDisplayDiagnostics(LinearLayout panel, Display.Mode current) {
         addSectionLabel(panel, "Qualcomm composer");
         addKeyValue(panel, "Probe", qualcommDiagnostics.statusLine());
         if (qualcommDiagnostics.probed) {
@@ -309,15 +321,15 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         setBusy("Requesting root for Qualcomm diagnostics...");
         executor.execute(() -> {
             try {
-                ensureRootAvailable();
-                QualcommDiagnostics diagnostics = collectQualcommDiagnostics();
-                mainHandler.post(() -> {
+                root.ensureAvailable();
+                DisplayDiagnostics diagnostics = probe.readQualcomm();
+                postUi(() -> {
                     qualcommDiagnostics = diagnostics;
                     refreshDisplays("Qualcomm diagnostics updated");
                 });
             } catch (Exception e) {
-                QualcommDiagnostics diagnostics = QualcommDiagnostics.failed(e.getMessage());
-                mainHandler.post(() -> {
+                DisplayDiagnostics diagnostics = DisplayDiagnostics.failed(e.getMessage());
+                postUi(() -> {
                     qualcommDiagnostics = diagnostics;
                     refreshDisplays("Qualcomm diagnostics failed");
                     showError("Qualcomm diagnostics failed", e);
@@ -335,218 +347,148 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         setBusy("Requesting root...");
         executor.execute(() -> {
             try {
-                ensureRootAvailable();
+                root.ensureAvailable();
                 applyQualcommModeOverride(display, mode);
             } catch (Exception e) {
-                mainHandler.post(() -> showError("Mode override failed", e));
+                postUi(() -> showError("Mode override failed", e));
             }
         });
     }
 
-    private void applyQualcommModeOverride(Display display, Display.Mode mode) throws Exception {
-        QualcommDiagnostics diagnostics = collectQualcommDiagnostics();
-        qualcommDiagnostics = diagnostics;
+    private boolean isQualcommDevice() {
+        String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER : "";
+        String hardware = (soc + " " + Build.HARDWARE + " " + Build.BOARD).toLowerCase(Locale.ROOT);
+        return hardware.contains("qualcomm") || hardware.contains("qcom")
+                || hardware.contains("msm") || hardware.contains("sdm");
+    }
 
-        ForceModePlan plan = createForceModePlan(mode, diagnostics);
-        String propertyValue = plan.propertyValue;
-        String command = "setprop " + shellQuote(QUALCOMM_MODE_OVERRIDE_PROP)
-                + " " + shellQuote(propertyValue)
-                + " && actual=$(getprop " + shellQuote(QUALCOMM_MODE_OVERRIDE_PROP) + ")"
-                + " && [ \"$actual\" = " + shellQuote(propertyValue) + " ]"
-                + " || { echo \"Failed to set " + QUALCOMM_MODE_OVERRIDE_PROP
-                + ", current value: $actual\"; exit 5; }";
-        CommandResult result = runRootCommand(command);
-        if (result.exitCode != 0) {
-            throw new IllegalStateException(result.output.trim());
+    private boolean isMediaTekDevice() {
+        String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER : "";
+        return (soc + " " + Build.HARDWARE).toLowerCase(Locale.ROOT).contains("mediatek")
+                || Build.HARDWARE.toLowerCase(Locale.ROOT).startsWith("mt");
+    }
+
+    private void addMediaTekControls(LinearLayout panel, Display display) {
+        addSectionLabel(panel, "MediaTek external display");
+        addKeyValue(panel, "Backend", "Temporary memory properties · resets on phone reboot");
+        addKeyValue(panel, "Apply", "Requires restarting the display service. Android UI and apps may reload.");
+        addKeyValue(panel, "Probe", mediaTekDiagnostics.probed ? mediaTekDiagnostics.drmLine() : "Not probed");
+        Button loadModes = primaryButton("Load monitor modes (root)");
+        loadModes.setOnClickListener(v -> {
+            setBusy("Reading MediaTek DRM modes...");
+            executor.execute(() -> {
+                try {
+                    root.ensureAvailable();
+                    root.requireExternalDisplay(display.getDisplayId());
+                    DisplayDiagnostics diagnostics = probe.readDrm();
+                    postUi(() -> {
+                        mediaTekDiagnostics = diagnostics;
+                        selectedDrmModes.remove(display.getDisplayId());
+                        refreshDisplays("Monitor modes loaded");
+                    });
+                } catch (Exception e) {
+                    postUi(() -> showError("Monitor probe failed", e));
+                }
+            });
+        });
+        panel.addView(loadModes);
+        List<DrmMode> modes = new ArrayList<>();
+        for (DrmConnector connector : mediaTekDiagnostics.drmConnectors) {
+            if (connector.connectedExternal()) {
+                modes.addAll(connector.modes);
+                addKeyValue(panel, "Kernel output", connector.activeMode == null ? "Unavailable"
+                        : connector.activeMode.width + "x" + connector.activeMode.height + " @ "
+                        + connector.activeMode.refresh + " Hz · " + connector.activeMode.clock + " kHz");
+            }
         }
+        RadioGroup group = new RadioGroup(this);
+        Map<Integer, DrmMode> choices = new HashMap<>();
+        for (DrmMode mode : modes) {
+            // Interlaced / doublescan modes need different period handling.
+            if (!mode.selectable()) continue;
+            RadioButton radio = new RadioButton(this);
+            radio.setId(View.generateViewId());
+            radio.setText(mode.width + "x" + mode.height + " @ " + mode.refresh
+                    + " Hz · timing #" + mode.index);
+            radio.setTextColor(color(R.color.text_primary));
+            choices.put(radio.getId(), mode);
+            group.addView(radio);
+            if (Integer.valueOf(mode.index).equals(selectedDrmModes.get(display.getDisplayId()))) {
+                group.check(radio.getId());
+            }
+        }
+        group.setOnCheckedChangeListener((radios, checkedId) -> {
+            DrmMode selected = choices.get(checkedId);
+            if (selected != null) selectedDrmModes.put(display.getDisplayId(), selected.index);
+        });
+        panel.addView(group);
+        Button configure = primaryButton("Configure selected monitor mode");
+        configure.setEnabled(!choices.isEmpty());
+        configure.setOnClickListener(v -> {
+            DrmMode mode = choices.get(group.getCheckedRadioButtonId());
+            if (mode == null) {
+                showMessage("Select a mode", "Choose a monitor timing first.");
+                return;
+            }
+            setBusy("Configuring temporary MediaTek mode...");
+            executor.execute(() -> {
+                try {
+                    root.ensureAvailable();
+                    String value = mediaTek.configure(display.getDisplayId(), mode);
+                    postUi(() -> {
+                        refreshDisplays("Configured " + value + " · restart display service to apply");
+                        showMessage("Temporary mode configured", "The active mode has not changed yet.\n\n"
+                                + "Tap Restart display service to apply. Android UI and apps may reload. "
+                                + "After unlocking, reopen this app and check Current mode.");
+                    });
+                } catch (Exception e) {
+                    postUi(() -> showError("MediaTek configuration failed", e));
+                }
+            });
+        });
+        panel.addView(configure);
+        Button restore = compactButton("Restore automatic monitor mode");
+        restore.setOnClickListener(v -> executor.execute(() -> {
+            try {
+                root.ensureAvailable();
+                mediaTek.restore();
+                postUi(() -> refreshDisplays("Original boot preference restored in memory · restart display service"));
+            } catch (Exception e) {
+                postUi(() -> showError("Restore failed", e));
+            }
+        }));
+        panel.addView(restore);
+        Button restart = primaryButton("Restart display service");
+        restart.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Restart display service?")
+                .setMessage("Android UI and running apps may reload. Unlock your phone and reopen this app "
+                        + "to verify Current mode. No phone reboot or system file changes are required.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Restart", (dialog, which) -> executor.execute(() -> {
+                    try {
+                        root.ensureAvailable();
+                        mediaTek.restart();
+                    } catch (Exception e) {
+                        postUi(() -> showError("Restart failed", e));
+                    }
+                })).show());
+        panel.addView(restart);
+    }
 
-        mainHandler.post(() -> {
-            statusView.setText("Configured " + modeSpec(mode));
+    private void applyQualcommModeOverride(Display display, Display.Mode mode) throws Exception {
+        DisplayDiagnostics diagnostics = probe.readQualcomm();
+        QualcommDisplayController.Plan plan = qualcomm.configure(mode, diagnostics);
+        String propertyValue = plan.propertyValue;
+
+        postUi(() -> {
+            qualcommDiagnostics = diagnostics;
             refreshDisplays("Configured " + modeSpec(mode));
             showMessage("Mode override configured",
-                    "Set " + QUALCOMM_MODE_OVERRIDE_PROP + "=" + propertyValue
+                    "Set " + QualcommDisplayController.MODE_OVERRIDE_PROP + "=" + propertyValue
                             + " for display " + display.getDisplayId() + ".\n\n"
                             + plan.diagnosticsSummary + "\n\n"
                             + "Replug Type-C to make Qualcomm composer initialize the external display with this mode.");
         });
-    }
-
-    private ForceModePlan createForceModePlan(Display.Mode mode, QualcommDiagnostics diagnostics) {
-        List<QualcommConfig> matches = diagnostics.matchingConfigs(mode);
-        DrmMode drmMode = diagnostics.bestMatchingDrmMode(mode);
-        if (drmMode == null || drmMode.selector <= 0) {
-            throw new IllegalStateException(
-                    "Could not derive Qualcomm mode selector from DRM connector modes.\n\n"
-                            + "Probe status: " + diagnostics.statusLine() + "\n"
-                            + "DRM: " + diagnostics.drmLine() + "\n"
-                            + "Selected Android mode: " + formatMode(mode));
-        }
-
-        int width = drmMode.width;
-        int height = drmMode.height;
-        int refresh = drmMode.refresh;
-        int selector = drmMode.selector;
-        if (!matches.isEmpty()) {
-            QualcommConfig config = matches.get(0);
-            if (config.width == width && config.height == height) {
-                refresh = config.roundedRefresh;
-            }
-        }
-
-        String propertyValue = width + ":" + height + ":" + refresh + ":"
-                + selector;
-        StringBuilder summary = new StringBuilder();
-        summary.append("Selector: derived from DRM mode flags. ")
-                .append(drmMode.diagnosticLabel());
-        if (diagnostics.available) {
-            summary.append("\nQTI: ").append(diagnostics.configCountLine())
-                    .append(", ").append(diagnostics.activeConfigLine());
-            if (matches.isEmpty()) {
-                summary.append("\nQTI match: none for ").append(modeSpec(mode))
-                        .append("; using Android mode dimensions.");
-            } else {
-                summary.append("\nQTI match: ");
-                for (int i = 0; i < matches.size(); i++) {
-                    if (i > 0) summary.append(", ");
-                    summary.append("#").append(matches.get(i).index);
-                }
-                if (matches.size() > 1) {
-                    summary.append(" (multiple configs share this size/refresh)");
-                }
-            }
-        } else {
-            summary.append("\nQTI probe unavailable: ")
-                    .append(emptyFallback(diagnostics.rawError(), "unknown error"));
-        }
-        return new ForceModePlan(propertyValue, summary.toString());
-    }
-
-    private void ensureRootAvailable() throws Exception {
-        CommandResult rootCheck = runRootCommand("id");
-        if (rootCheck.exitCode != 0 || !rootCheck.output.contains("uid=0")) {
-            throw new IllegalStateException(
-                    "Root was not granted to this app.\n\n"
-                            + "Magisk's standard flow is: the app executes su, "
-                            + "then Magisk asks whether to grant root to this package.\n\n"
-                            + "Open Magisk > Superuser and allow Change Resolution. "
-                            + "Also check that Superuser access is enabled for Apps.\n\n"
-                            + rootCheck.output.trim());
-        }
-    }
-
-    private CommandResult runRootCommand(String command) throws Exception {
-        Process process = new ProcessBuilder("su", "-c", command)
-                .redirectErrorStream(true)
-                .start();
-
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        Thread reader = new Thread(() -> {
-            try (InputStream in = process.getInputStream()) {
-                byte[] buffer = new byte[4096];
-                int n;
-                while ((n = in.read(buffer)) >= 0) {
-                    output.write(buffer, 0, n);
-                }
-            } catch (Exception ignored) {
-            }
-        }, "root-output-reader");
-        reader.start();
-
-        boolean finished = process.waitFor(ROOT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        if (!finished) {
-            process.destroyForcibly();
-            reader.join(1000);
-            return new CommandResult(124, output.toString(StandardCharsets.UTF_8.name()) + "\nTimed out");
-        }
-        reader.join(1000);
-        return new CommandResult(process.exitValue(), output.toString(StandardCharsets.UTF_8.name()));
-    }
-
-    private QualcommDiagnostics collectQualcommDiagnostics() throws Exception {
-        String probePath = ensureQtiProbeExecutable();
-        String command = "chmod 700 " + shellQuote(probePath)
-                + " && LD_LIBRARY_PATH=/vendor/lib64:/system_ext/lib64 "
-                + shellQuote(probePath) + " diag external";
-        CommandResult result = runRootCommand(command);
-
-        String json = extractJsonObject(result.output);
-        QualcommDiagnostics diagnostics;
-        if (json.isEmpty()) {
-            diagnostics = QualcommDiagnostics.failed(
-                    "qti-display-probe did not return JSON. exit=" + result.exitCode
-                            + " output=" + trimForDisplay(result.output, 600));
-        } else {
-            diagnostics = QualcommDiagnostics.fromJson(json, result.output, result.exitCode);
-        }
-        diagnostics.extraDiagnostics = collectRootDisplayDiagnostics();
-        return diagnostics;
-    }
-
-    private String ensureQtiProbeExecutable() throws Exception {
-        boolean arm64 = false;
-        for (String abi : Build.SUPPORTED_ABIS) {
-            if ("arm64-v8a".equals(abi)) {
-                arm64 = true;
-                break;
-            }
-        }
-        if (!arm64) {
-            throw new IllegalStateException("This build only includes the arm64-v8a Qualcomm probe.");
-        }
-
-        File dir = new File(getCodeCacheDir(), "native");
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new IllegalStateException("Failed to create " + dir);
-        }
-        File out = new File(dir, QTI_PROBE_FILE_NAME);
-        try (InputStream in = getAssets().open(QTI_PROBE_ASSET);
-             FileOutputStream fileOut = new FileOutputStream(out, false)) {
-            byte[] buffer = new byte[16384];
-            int n;
-            while ((n = in.read(buffer)) >= 0) {
-                fileOut.write(buffer, 0, n);
-            }
-        }
-        if (!out.setExecutable(true, true)) {
-            throw new IllegalStateException("Failed to mark qti-display-probe executable");
-        }
-        out.setReadable(true, true);
-        return out.getAbsolutePath();
-    }
-
-    private String collectRootDisplayDiagnostics() {
-        String command = "printf 'property=" + QUALCOMM_MODE_OVERRIDE_PROP + "='"
-                + "; getprop " + shellQuote(QUALCOMM_MODE_OVERRIDE_PROP)
-                + "; printf 'composerPid='"
-                + "; pidof vendor.qti.hardware.display.composer-service 2>/dev/null"
-                + " || pidof android.hardware.graphics.composer 2>/dev/null || true"
-                + "; for d in /sys/class/drm/card*-DP-* /sys/class/drm/card*-HDMI-*; do"
-                + " [ -e \"$d/status\" ] || continue;"
-                + " name=${d##*/};"
-                + " status=$(cat \"$d/status\" 2>/dev/null || true);"
-                + " enabled=$(cat \"$d/enabled\" 2>/dev/null || true);"
-                + " modes=$(tr '\\n' ',' < \"$d/modes\" 2>/dev/null | sed 's/,$//' || true);"
-                + " printf '\\n%s status=%s enabled=%s modes=%s' \"$name\" \"$status\" \"$enabled\" \"$modes\";"
-                + " done";
-        try {
-            CommandResult result = runRootCommand(command);
-            String value = result.output.trim();
-            if (result.exitCode != 0) {
-                value = "exit=" + result.exitCode + " " + value;
-            }
-            return trimForDisplay(value, 1600);
-        } catch (Exception e) {
-            return "extra diagnostics failed: " + e.getMessage();
-        }
-    }
-
-    private String extractJsonObject(String output) {
-        int start = output.indexOf('{');
-        int end = output.lastIndexOf('}');
-        if (start < 0 || end < start) {
-            return "";
-        }
-        return output.substring(start, end + 1);
     }
 
     private List<Display.Mode> sortedModes(Display.Mode[] modes) {
@@ -742,6 +684,12 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         return bg;
     }
 
+    private void postUi(Runnable action) {
+        mainHandler.post(() -> {
+            if (!isFinishing() && !isDestroyed()) action.run();
+        });
+    }
+
     private void setBusy(String message) {
         statusView.setText(message);
     }
@@ -773,463 +721,6 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private String shellQuote(String value) {
-        return "'" + value.replace("'", "'\"'\"'") + "'";
-    }
-
-    private static final class ForceModePlan {
-        final String propertyValue;
-        final String diagnosticsSummary;
-
-        ForceModePlan(String propertyValue, String diagnosticsSummary) {
-            this.propertyValue = propertyValue;
-            this.diagnosticsSummary = diagnosticsSummary;
-        }
-    }
-
-    private static final class QualcommDiagnostics {
-        boolean probed;
-        boolean available;
-        String library = "";
-        String error = "";
-        String rawOutput = "";
-        String extraDiagnostics = "";
-        int commandExitCode = 0;
-
-        final List<String> loadErrors = new ArrayList<>();
-        final List<String> missingSymbols = new ArrayList<>();
-        final Map<String, Boolean> symbols = new HashMap<>();
-        final List<QualcommConfig> configs = new ArrayList<>();
-        final List<DrmConnector> drmConnectors = new ArrayList<>();
-
-        Boolean connected;
-        int connectedErr = Integer.MIN_VALUE;
-        Integer configCount;
-        int configCountErr = Integer.MIN_VALUE;
-        Integer activeConfig;
-        int activeConfigErr = Integer.MIN_VALUE;
-        boolean drmAvailable;
-        String drmPath = "";
-        String drmError = "";
-
-        static QualcommDiagnostics notProbed() {
-            QualcommDiagnostics diagnostics = new QualcommDiagnostics();
-            diagnostics.probed = false;
-            diagnostics.error = "not probed";
-            return diagnostics;
-        }
-
-        static QualcommDiagnostics failed(String error) {
-            QualcommDiagnostics diagnostics = new QualcommDiagnostics();
-            diagnostics.probed = true;
-            diagnostics.available = false;
-            diagnostics.error = error == null ? "unknown error" : error;
-            return diagnostics;
-        }
-
-        static QualcommDiagnostics fromJson(String json, String rawOutput, int exitCode) throws Exception {
-            JSONObject root = new JSONObject(json);
-            QualcommDiagnostics diagnostics = new QualcommDiagnostics();
-            diagnostics.probed = true;
-            diagnostics.available = root.optBoolean("ok", false);
-            diagnostics.library = root.optString("library", "");
-            diagnostics.error = root.optString("error", "");
-            diagnostics.rawOutput = rawOutput == null ? "" : rawOutput;
-            diagnostics.commandExitCode = exitCode;
-
-            readStringArray(root.optJSONArray("loadErrors"), diagnostics.loadErrors);
-            readStringArray(root.optJSONArray("missingSymbols"), diagnostics.missingSymbols);
-
-            JSONObject symbolsObject = root.optJSONObject("symbols");
-            if (symbolsObject != null) {
-                JSONArray names = symbolsObject.names();
-                if (names != null) {
-                    for (int i = 0; i < names.length(); i++) {
-                        String name = names.optString(i, "");
-                        if (!name.isEmpty()) {
-                            diagnostics.symbols.put(name, symbolsObject.optBoolean(name, false));
-                        }
-                    }
-                }
-            }
-
-            JSONObject connectedObject = root.optJSONObject("connected");
-            if (connectedObject != null) {
-                diagnostics.connectedErr = connectedObject.optInt("err", Integer.MIN_VALUE);
-                diagnostics.connected = connectedObject.optBoolean("value", false);
-            }
-
-            JSONObject countObject = root.optJSONObject("configCount");
-            if (countObject != null) {
-                diagnostics.configCountErr = countObject.optInt("err", Integer.MIN_VALUE);
-                diagnostics.configCount = countObject.optInt("value", 0);
-            }
-
-            JSONObject activeObject = root.optJSONObject("activeConfig");
-            if (activeObject != null) {
-                diagnostics.activeConfigErr = activeObject.optInt("err", Integer.MIN_VALUE);
-                diagnostics.activeConfig = activeObject.optInt("value", -1);
-            }
-
-            JSONArray configsArray = root.optJSONArray("configs");
-            if (configsArray != null) {
-                for (int i = 0; i < configsArray.length(); i++) {
-                    JSONObject configObject = configsArray.optJSONObject(i);
-                    if (configObject != null) {
-                        diagnostics.configs.add(QualcommConfig.fromJson(configObject));
-                    }
-                }
-            }
-
-            JSONObject drmObject = root.optJSONObject("drm");
-            if (drmObject != null) {
-                diagnostics.drmAvailable = drmObject.optBoolean("ok", false);
-                diagnostics.drmPath = drmObject.optString("path", "");
-                diagnostics.drmError = drmObject.optString("error", "");
-                JSONArray connectorsArray = drmObject.optJSONArray("connectors");
-                if (connectorsArray != null) {
-                    for (int i = 0; i < connectorsArray.length(); i++) {
-                        JSONObject connectorObject = connectorsArray.optJSONObject(i);
-                        if (connectorObject != null) {
-                            diagnostics.drmConnectors.add(DrmConnector.fromJson(connectorObject));
-                        }
-                    }
-                }
-            }
-            return diagnostics;
-        }
-
-        private static void readStringArray(JSONArray array, List<String> out) {
-            if (array == null) return;
-            for (int i = 0; i < array.length(); i++) {
-                String value = array.optString(i, "");
-                if (!value.isEmpty()) out.add(value);
-            }
-        }
-
-        List<QualcommConfig> matchingConfigs(Display.Mode mode) {
-            List<QualcommConfig> matches = new ArrayList<>();
-            if (mode == null) return matches;
-            int roundedRefresh = Math.round(mode.getRefreshRate());
-            for (QualcommConfig config : configs) {
-                if (config.err == 0
-                        && config.width == mode.getPhysicalWidth()
-                        && config.height == mode.getPhysicalHeight()
-                        && (Math.abs(config.refresh - mode.getRefreshRate()) <= REFRESH_MATCH_TOLERANCE_HZ
-                        || config.roundedRefresh == roundedRefresh)) {
-                    matches.add(config);
-                }
-            }
-            return matches;
-        }
-
-        DrmMode bestMatchingDrmMode(Display.Mode mode) {
-            if (mode == null) return null;
-            List<DrmMode> candidates = new ArrayList<>();
-            for (DrmConnector connector : drmConnectors) {
-                if (!connector.connectedExternal()) continue;
-                for (DrmMode drmMode : connector.modes) {
-                    if (drmMode.matches(mode)) {
-                        candidates.add(drmMode);
-                    }
-                }
-            }
-            if (candidates.isEmpty()) {
-                for (DrmConnector connector : drmConnectors) {
-                    if (!connector.connected()) continue;
-                    for (DrmMode drmMode : connector.modes) {
-                        if (drmMode.matches(mode)) {
-                            candidates.add(drmMode);
-                        }
-                    }
-                }
-            }
-            if (candidates.isEmpty()) return null;
-            candidates.sort(Comparator
-                    .comparingInt((DrmMode drmMode) -> drmMode.selector > 0 ? 0 : 1)
-                    .thenComparingInt(drmMode -> Math.abs(drmMode.refresh - Math.round(mode.getRefreshRate())))
-                    .thenComparingInt(drmMode -> drmMode.index));
-            return candidates.get(0);
-        }
-
-        String statusLine() {
-            if (!probed) return "not probed";
-            if (available) {
-                return "available"
-                        + (commandExitCode == 0 ? "" : " (exit=" + commandExitCode + ")");
-            }
-            String reason = rawError();
-            if (reason.isEmpty()) reason = "unavailable";
-            return reason;
-        }
-
-        String connectedLine() {
-            if (connected == null) return "unknown";
-            return connected + errSuffix(connectedErr);
-        }
-
-        String configCountLine() {
-            if (configCount == null) return "unknown";
-            return configCount + errSuffix(configCountErr);
-        }
-
-        String activeConfigLine() {
-            if (activeConfig == null) return "unknown";
-            return "#" + activeConfig + errSuffix(activeConfigErr);
-        }
-
-        String symbolLine() {
-            if (symbols.isEmpty()) return "unknown";
-            int ok = 0;
-            for (Boolean value : symbols.values()) {
-                if (Boolean.TRUE.equals(value)) ok++;
-            }
-            return ok + "/" + symbols.size() + " present";
-        }
-
-        String drmLine() {
-            if (!drmAvailable) {
-                return emptyStatic(drmError, "unavailable");
-            }
-            int connectedExternal = 0;
-            int modeCount = 0;
-            for (DrmConnector connector : drmConnectors) {
-                if (connector.connectedExternal()) {
-                    connectedExternal++;
-                    modeCount += connector.modes.size();
-                }
-            }
-            return emptyStatic(drmPath, "/dev/dri/card0")
-                    + " connectedExternal=" + connectedExternal
-                    + " modes=" + modeCount;
-        }
-
-        String rawError() {
-            if (error != null && !error.trim().isEmpty()) return error.trim();
-            if (!missingSymbols.isEmpty()) return missingSymbols.get(0);
-            if (!loadErrors.isEmpty()) return loadErrors.get(0);
-            return "";
-        }
-
-        private String errSuffix(int err) {
-            if (err == Integer.MIN_VALUE || err == 0) return "";
-            return " err=" + err;
-        }
-
-        private static String emptyStatic(String value, String fallback) {
-            if (value == null || value.trim().isEmpty()) return fallback;
-            return value;
-        }
-    }
-
-    private static final class QualcommConfig {
-        int index;
-        int err;
-        int width;
-        int height;
-        double refresh;
-        int roundedRefresh;
-        long vsyncPeriodNs;
-        double xdpi;
-        double ydpi;
-        int panelType;
-        boolean yuv;
-        boolean active;
-        Integer switchErr;
-        Boolean switchSupported;
-
-        static QualcommConfig fromJson(JSONObject object) {
-            QualcommConfig config = new QualcommConfig();
-            config.index = object.optInt("index", -1);
-            config.err = object.optInt("err", Integer.MIN_VALUE);
-            config.width = object.optInt("width", 0);
-            config.height = object.optInt("height", 0);
-            config.refresh = object.optDouble("refresh", 0.0d);
-            config.roundedRefresh = object.optInt("roundedRefresh", (int) Math.round(config.refresh));
-            config.vsyncPeriodNs = object.optLong("vsyncPeriodNs", 0L);
-            config.xdpi = object.optDouble("xdpi", 0.0d);
-            config.ydpi = object.optDouble("ydpi", 0.0d);
-            config.panelType = object.optInt("panelType", 0);
-            config.yuv = object.optBoolean("isYuv", false);
-            config.active = object.optBoolean("active", false);
-            JSONObject switchObject = object.optJSONObject("switchFromActive");
-            if (switchObject != null) {
-                config.switchErr = switchObject.optInt("err", Integer.MIN_VALUE);
-                config.switchSupported = switchObject.optBoolean("supported", false);
-            }
-            return config;
-        }
-
-        String format(Display.Mode current) {
-            StringBuilder out = new StringBuilder();
-            out.append("#").append(index);
-            if (err != 0) {
-                out.append(" err=").append(err);
-                return out.toString();
-            }
-            out.append("  ")
-                    .append(width).append("x").append(height)
-                    .append(" @ ").append(String.format(Locale.US, "%.2f", refresh)).append(" Hz");
-            if (active) out.append(" active");
-            if (current != null
-                    && width == current.getPhysicalWidth()
-                    && height == current.getPhysicalHeight()
-                    && Math.abs(refresh - current.getRefreshRate()) <= REFRESH_MATCH_TOLERANCE_HZ) {
-                out.append(" Android-current");
-            }
-            if (switchSupported != null) {
-                out.append(" switch=").append(switchSupported);
-                if (switchErr != null && switchErr != 0) out.append(" err=").append(switchErr);
-            }
-            out.append(" vsync=").append(vsyncPeriodNs).append("ns")
-                    .append(" dpi=").append(String.format(Locale.US, "%.1f", xdpi))
-                    .append("x").append(String.format(Locale.US, "%.1f", ydpi))
-                    .append(" panel=").append(panelType)
-                    .append(" yuv=").append(yuv);
-            return out.toString();
-        }
-    }
-
-    private static final class DrmConnector {
-        int id;
-        String name = "";
-        int type;
-        int typeId;
-        String connection = "";
-        boolean external;
-        int encoder;
-        String error = "";
-        final List<DrmMode> modes = new ArrayList<>();
-
-        static DrmConnector fromJson(JSONObject object) {
-            DrmConnector connector = new DrmConnector();
-            connector.id = object.optInt("id", -1);
-            connector.name = object.optString("name", "");
-            connector.type = object.optInt("type", 0);
-            connector.typeId = object.optInt("typeId", 0);
-            connector.connection = object.optString("connection", "");
-            connector.external = object.optBoolean("external", false);
-            connector.encoder = object.optInt("encoder", 0);
-            connector.error = object.optString("err", "");
-            JSONArray modesArray = object.optJSONArray("modes");
-            if (modesArray != null) {
-                for (int i = 0; i < modesArray.length(); i++) {
-                    JSONObject modeObject = modesArray.optJSONObject(i);
-                    if (modeObject != null) {
-                        DrmMode mode = DrmMode.fromJson(modeObject);
-                        mode.connectorName = connector.name;
-                        connector.modes.add(mode);
-                    }
-                }
-            }
-            return connector;
-        }
-
-        boolean connected() {
-            return "connected".equals(connection);
-        }
-
-        boolean connectedExternal() {
-            return connected() && external;
-        }
-
-        String format() {
-            StringBuilder out = new StringBuilder();
-            out.append(empty(name, "connector#" + id))
-                    .append(" ").append(connection)
-                    .append(" type=").append(type)
-                    .append(":").append(typeId)
-                    .append(" encoder=").append(encoder)
-                    .append(" modes=").append(modes.size());
-            if (!error.isEmpty()) out.append(" err=").append(error);
-            return out.toString();
-        }
-
-        private static String empty(String value, String fallback) {
-            if (value == null || value.trim().isEmpty()) return fallback;
-            return value;
-        }
-    }
-
-    private static final class DrmMode {
-        int index;
-        String connectorName = "";
-        String name = "";
-        int width;
-        int height;
-        int refresh;
-        int clock;
-        int flags;
-        int type;
-        int selector;
-
-        static DrmMode fromJson(JSONObject object) {
-            DrmMode mode = new DrmMode();
-            mode.index = object.optInt("index", -1);
-            mode.name = object.optString("name", "");
-            mode.width = object.optInt("width", 0);
-            mode.height = object.optInt("height", 0);
-            mode.refresh = object.optInt("refresh", 0);
-            mode.clock = object.optInt("clock", 0);
-            mode.flags = object.optInt("flags", 0);
-            mode.type = object.optInt("type", 0);
-            mode.selector = object.optInt("selector", mode.type);
-            return mode;
-        }
-
-        boolean matches(Display.Mode mode) {
-            if (mode == null) return false;
-            return width == mode.getPhysicalWidth()
-                    && height == mode.getPhysicalHeight()
-                    && (Math.abs(refresh - mode.getRefreshRate()) <= REFRESH_MATCH_TOLERANCE_HZ
-                    || refresh == Math.round(mode.getRefreshRate()));
-        }
-
-        String format(Display.Mode current) {
-            StringBuilder out = new StringBuilder();
-            out.append(connectorName)
-                    .append("[")
-                    .append(index)
-                    .append("] ")
-                    .append(width)
-                    .append("x")
-                    .append(height)
-                    .append(" @ ")
-                    .append(refresh)
-                    .append(" Hz");
-            if (current != null && matches(current)) out.append(" Android-current");
-            out.append(" flags=0x")
-                    .append(Integer.toHexString(flags))
-                    .append(" type=0x")
-                    .append(Integer.toHexString(type))
-                    .append(" selector=")
-                    .append(selector)
-                    .append(" clock=")
-                    .append(clock);
-            if (!name.isEmpty()) {
-                out.append(" name=").append(name);
-            }
-            return out.toString();
-        }
-
-        String diagnosticLabel() {
-            return connectorName + "[" + index + "]"
-                    + " type=0x" + Integer.toHexString(type)
-                    + " flags=0x" + Integer.toHexString(flags)
-                    + " selector=" + selector;
-        }
-    }
-
-    private static final class CommandResult {
-        final int exitCode;
-        final String output;
-
-        CommandResult(int exitCode, String output) {
-            this.exitCode = exitCode;
-            this.output = output == null ? "" : output;
-        }
     }
 
 }

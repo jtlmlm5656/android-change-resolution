@@ -1,8 +1,34 @@
 # Android Change Resolution
 
-Android display diagnostics app with an optional root-only action to set the next Qualcomm external-display mode.
+Android display diagnostics app with root-only external-display mode control for Qualcomm and MediaTek display stacks.
 
-Most of the app works without root. It uses Android public display APIs to list connected displays, display parameters, supported `Display.Mode` entries, and the currently active mode. Root is only requested when the user taps **Set selected mode** on an external display.
+Most of the app works without root. It uses Android public display APIs to list connected displays, display parameters, supported `Display.Mode` entries, and the currently active mode. Root is requested only for mode control and optional diagnostics.
+
+## MediaTek / vivo X300
+
+The MT6993 vivo display stack exposes only its chosen external timing to Android, even when the monitor advertises more DRM modes. The MediaTek panel therefore loads connector timings with a root-only DRM probe rather than using Android's single-entry mode list.
+
+On compatible single-external-display MediaTek composers, the temporary configuration format is:
+
+```text
+persist.vendor.hwcomposer.boot_display_config.display_1=<DRM-index>_<width>x<height>@<vsync-period-ns>
+persist.vendor.hwcomposer.boot_display_config.state.display_1=ENABLE
+```
+
+Despite these property names, this app writes them **only with `resetprop -n`**, bypassing the property service and persistent storage. KernelSU or Magisk's `resetprop` is required. There is no `setprop` fallback for these persistent properties, no system-file patching, and no boot-time module. A phone reboot discards the in-memory override.
+
+1. Connect the external monitor and tap **Load monitor modes (root)**.
+2. Select a DRM timing and tap **Configure selected monitor mode**. The app rechecks the monitor timing and composer topology before updating memory properties.
+3. Tap **Restart display service**, after reviewing the disruption warning. On X300, the composer reads this configuration when creating the display object; replugging alone does not reload it. Restarting `vendor.hwcomposer` also reloads Android UI and may stop running apps. The phone is not rebooted.
+4. Unlock the phone, reopen the app, and check the active mode. Also confirm the monitor's input information; configuring a property alone is not evidence of a successful physical mode switch.
+
+**Restore automatic monitor mode** reads the original persistent-property values with `resetprop -P` and restores those values in memory, without writing persistent storage. Restart the display service again to apply the restored configuration. Existing stored vendor preferences, if any, are preserved.
+
+This backend checks the MediaTek vendor-library property format, the single-external-display topology, and the connected monitor's DRM mode list. Compatibility with every MediaTek device is not guaranteed. Interlaced and doublescan timings are excluded.
+
+Device validation (2026-11-14): vivo V2509A / MT6993 with a Type-C portable monitor switched from 1920x1080@60 to 1920x1080@120 (DRM timing #1, 286000 kHz), then back to automatic 1920x1080@60 (141750 kHz). Both kernel CRTC readback and the monitor's input menu confirmed the refresh rates. No persistent-property values were created. The probe also reports the active kernel CRTC timing alongside Android's mode.
+
+Other display stacks retain the diagnostics UI; mode control is enabled only for the Qualcomm and MediaTek paths described here.
 
 ## Features
 
@@ -13,6 +39,7 @@ Most of the app works without root. It uses Android public display APIs to list 
 - Optionally probe Qualcomm composer configs through a root-only native helper.
 - Let the user choose an external-display mode and write Qualcomm's mode override property.
 - Prompt the user to replug Type-C so Qualcomm composer applies the selected mode during hotplug initialization.
+- Load full DRM monitor timings and configure a temporary MediaTek override, with explicit service restart and restoration controls.
 
 ## Qualcomm Mode Override
 
@@ -70,9 +97,28 @@ Build the debug APK:
 gradle :app:assembleDebug
 ```
 
-The native probe is built from `app/src/main/cpp/qti_display_probe.cpp` and packaged as `assets/native/arm64-v8a/qti-display-probe`.
+The native probe is built from `app/src/main/cpp/display_probe.cpp` and packaged as `assets/native/arm64-v8a/display-probe`.
 
-## Runtime Flow
+The build locates the installed NDK through `ANDROID_HOME` or `ANDROID_SDK_ROOT` and selects its Windows, Linux, or macOS compiler. Generated probe assets are registered with Android's variant API so packaging and Lint depend on the native build.
+
+## Code layout and checks
+
+- `MainActivity`: display UI, selection state, and worker-to-UI callbacks.
+- `DisplayProbe` / `DisplayDiagnostics`: native probe extraction, JSON parsing, DRM timings, and optional Qualcomm config diagnostics.
+- `QualcommDisplayController`: Qualcomm mode-selector planning and property verification.
+- `MediaTekDisplayController`: monitor/topology validation and explicit display-service restart.
+- `MemoryProperties`: memory-only `resetprop` transactions, verification, and rollback, including absent properties.
+- `RootShell`: bounded root commands and physical external-display validation.
+
+Run the build, JVM regression tests, and Android Lint together:
+
+```sh
+gradle :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+```
+
+Regression tests cover temporary-property rollback/restoration, unsupported timings, stale or multiple monitor configurations, shell errors, and missing `resetprop`. Local device logs and vendor binaries under `diagnostics/` are ignored by Git.
+
+## Qualcomm Runtime Flow
 
 Normal diagnostics:
 
@@ -91,6 +137,6 @@ Set selected mode:
 
 ## Root Scope
 
-Root is only used for Qualcomm diagnostics and the mode override action. The app does not disable SELinux, install Magisk modules, attach to composer, patch memory, inject code, or keep a background native process alive.
+Root is used for display diagnostics and mode control. The MediaTek path also offers an explicit display-service restart. The app does not disable SELinux, install Magisk modules, attach to composer, patch composer memory, inject code, or keep a background native process alive. It does not modify system partitions or boot images.
 
-This is Qualcomm-specific. Unsupported devices still get the non-root diagnostics UI.
+Unsupported devices still get the non-root diagnostics UI. The Qualcomm property path remains separate from the MediaTek memory-only override.

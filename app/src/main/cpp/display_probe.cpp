@@ -341,7 +341,21 @@ static void EmitDrmDiagnostics(std::ostream &out) {
           << ",\"type\":" << mode.type << ",\"selector\":"
           << ModeSelectorFromFlags(mode.flags) << "}";
     }
-    out << "]}";
+    out << "]";
+    drm_mode_get_encoder encoder = {};
+    encoder.encoder_id = conn.encoder_id;
+    if (conn.encoder_id && ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &encoder) == 0) {
+      drm_mode_crtc crtc = {};
+      crtc.crtc_id = encoder.crtc_id;
+      if (encoder.crtc_id && ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid) {
+        out << ",\"activeMode\":{\"crtc\":" << crtc.crtc_id
+            << ",\"width\":" << crtc.mode.hdisplay
+            << ",\"height\":" << crtc.mode.vdisplay
+            << ",\"refresh\":" << crtc.mode.vrefresh
+            << ",\"clock\":" << crtc.mode.clock << "}";
+      }
+    }
+    out << "}";
   }
   out << "]}";
   close(fd);
@@ -480,13 +494,19 @@ static int RunSetActive(DisplayConfig::DisplayType display, const char *value) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::cout << "{\"ok\":false,\"error\":\"usage: qti-display-probe diag "
+    std::cout << "{\"ok\":false,\"error\":\"usage: display-probe drm | diag "
                  "[external|primary|virtual] | set-active CONFIG "
                  "[external|primary|virtual]\"}\n";
     return 2;
   }
 
   std::string command = argv[1];
+  if (command == "drm") {
+    std::cout << "{\"ok\":true,";
+    EmitDrmDiagnostics(std::cout);
+    std::cout << "}\n";
+    return 0;
+  }
   DisplayConfig::DisplayType display = DisplayConfig::DISPLAY_EXTERNAL;
 
   if (command == "diag") {

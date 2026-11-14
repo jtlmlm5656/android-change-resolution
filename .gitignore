@@ -32,3 +32,6 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Local device logs, vendor binaries, and reverse-engineering scratch files
+/diagnostics/
