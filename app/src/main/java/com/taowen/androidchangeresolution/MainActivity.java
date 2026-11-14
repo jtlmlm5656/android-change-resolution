@@ -225,13 +225,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             return panel;
         }
 
-        if (isQualcommDevice()) {
-            addDisplayDiagnostics(panel, current);
-        } else {
-            addSectionLabel(panel, "Android display control");
-            addKeyValue(panel, "Backend", "Root · Android preferred display mode");
-            addKeyValue(panel, "Apply", "Switches immediately; verifies the active mode.");
-        }
+        addDisplayDiagnostics(panel, current);
 
         addSectionLabel(panel, "Supported modes");
         RadioGroup modeGroup = new RadioGroup(this);
@@ -274,12 +268,54 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             beginForceMode(display, mode);
         });
         panel.addView(applyButton);
+        Button verify = compactButton("Verify active output");
+        verify.setOnClickListener(v -> executor.execute(() -> {
+            try {
+                root.ensureAvailable();
+                DisplayDiagnostics diagnostics = probe.readDrm();
+                android.content.SharedPreferences pending = getPreferences(MODE_PRIVATE);
+                if (!pending.contains("pendingWidth")) throw new IllegalStateException("No pending mode request to verify.");
+                AndroidDisplayController.Timing target = new AndroidDisplayController.Timing(
+                        pending.getInt("pendingWidth", 0), pending.getInt("pendingHeight", 0), pending.getFloat("pendingRefresh", 0));
+                if (!AndroidDisplayController.matchesOutput(diagnostics, target)) {
+                    throw new IllegalStateException("Kernel output does not match the requested mode yet. Replug the external display and retry.");
+                }
+                postUi(() -> {
+                    qualcommDiagnostics = diagnostics;
+                    refreshDisplays("Kernel output verified");
+                    showMessage("Output verified", target.width + "x" + target.height + " @ " + target.refresh + " Hz");
+                });
+            } catch (Exception e) {
+                postUi(() -> showError("Output verification failed", e));
+            }
+        }));
+        panel.addView(verify);
+        Button restore = compactButton("Restore original display mode");
+        restore.setOnClickListener(v -> executor.execute(() -> {
+            try {
+                root.ensureAvailable();
+                android.content.SharedPreferences preferences = getPreferences(MODE_PRIVATE);
+                if (!preferences.contains("previousOverride")) {
+                    throw new IllegalStateException("No saved property override to restore.");
+                }
+                qualcomm.restore(preferences.getString("previousOverride", ""));
+                preferences.edit().remove("previousOverride").remove("pendingWidth")
+                        .remove("pendingHeight").remove("pendingRefresh").apply();
+                postUi(() -> showMessage("Original preference restored", "Replug the external display to apply the original mode selection."));
+            } catch (Exception e) {
+                postUi(() -> showError("Restore failed", e));
+            }
+        }));
+        panel.addView(restore);
 
         return panel;
     }
 
     private void addDisplayDiagnostics(LinearLayout panel, Display.Mode current) {
-        addSectionLabel(panel, "Qualcomm composer");
+        addSectionLabel(panel, "Display control capabilities");
+        addKeyValue(panel, "Mode backend", !qualcommDiagnostics.probed ? "Probe firmware capabilities first"
+                : qualcommDiagnostics.qualcommModeOverride ? "Qualcomm property override (replug to apply)"
+                : "Android transient preferred mode (if supported)");
         addKeyValue(panel, "Probe", qualcommDiagnostics.statusLine());
         if (qualcommDiagnostics.probed) {
             addKeyValue(panel, "DRM", qualcommDiagnostics.drmLine());
@@ -308,31 +344,31 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             for (QualcommConfig config : qualcommDiagnostics.configs) {
                 addKeyValue(panel, "QTI config", config.format(current));
             }
-        } else if (!qualcommDiagnostics.rawError().isEmpty()) {
+        } else if (qualcommDiagnostics.probed && !qualcommDiagnostics.rawError().isEmpty()) {
             addKeyValue(panel, "Unavailable", qualcommDiagnostics.rawError());
         }
 
-        Button probeButton = primaryButton("Probe Qualcomm configs");
+        Button probeButton = primaryButton("Probe display capabilities");
         probeButton.setOnClickListener(v -> beginQualcommProbe());
         panel.addView(probeButton);
     }
 
     private void beginQualcommProbe() {
-        setBusy("Requesting root for Qualcomm diagnostics...");
+        setBusy("Requesting root for display diagnostics...");
         executor.execute(() -> {
             try {
                 root.ensureAvailable();
                 DisplayDiagnostics diagnostics = probe.readQualcomm();
                 postUi(() -> {
                     qualcommDiagnostics = diagnostics;
-                    refreshDisplays("Qualcomm diagnostics updated");
+                    refreshDisplays("Display diagnostics updated");
                 });
             } catch (Exception e) {
                 DisplayDiagnostics diagnostics = DisplayDiagnostics.failed(e.getMessage());
                 postUi(() -> {
                     qualcommDiagnostics = diagnostics;
-                    refreshDisplays("Qualcomm diagnostics failed");
-                    showError("Qualcomm diagnostics failed", e);
+                    refreshDisplays("Display diagnostics failed");
+                    showError("Display diagnostics failed", e);
                 });
             }
         });
@@ -348,18 +384,24 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         executor.execute(() -> {
             try {
                 root.ensureAvailable();
-                applyQualcommModeOverride(display, mode);
+                root.requireSingleExternalDisplay(display.getDisplayId());
+                DisplayDiagnostics diagnostics = probe.readDrm();
+                if (diagnostics.qualcommModeOverride) {
+                    applyQualcommModeOverride(display, mode, diagnostics);
+                } else {
+                    Display.Mode previous = display.getMode();
+                    new AndroidDisplayController(root, probe::readDrm).apply(display.getDisplayId(),
+                            new AndroidDisplayController.Timing(mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate()),
+                            new AndroidDisplayController.Timing(previous.getPhysicalWidth(), previous.getPhysicalHeight(), previous.getRefreshRate()));
+                    postUi(() -> {
+                        qualcommDiagnostics = diagnostics;
+                        refreshDisplays("Kernel output verified: " + modeSpec(mode));
+                    });
+                }
             } catch (Exception e) {
                 postUi(() -> showError("Mode override failed", e));
             }
         });
-    }
-
-    private boolean isQualcommDevice() {
-        String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER : "";
-        String hardware = (soc + " " + Build.HARDWARE + " " + Build.BOARD).toLowerCase(Locale.ROOT);
-        return hardware.contains("qualcomm") || hardware.contains("qcom")
-                || hardware.contains("msm") || hardware.contains("sdm");
     }
 
     private boolean isMediaTekDevice() {
@@ -475,10 +517,14 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         panel.addView(restart);
     }
 
-    private void applyQualcommModeOverride(Display display, Display.Mode mode) throws Exception {
-        DisplayDiagnostics diagnostics = probe.readQualcomm();
+    private void applyQualcommModeOverride(Display display, Display.Mode mode, DisplayDiagnostics diagnostics) throws Exception {
         QualcommDisplayController.Plan plan = qualcomm.configure(mode, diagnostics);
         String propertyValue = plan.propertyValue;
+        if (!getPreferences(MODE_PRIVATE).contains("previousOverride")) {
+            getPreferences(MODE_PRIVATE).edit().putString("previousOverride", plan.previousValue).apply();
+        }
+        getPreferences(MODE_PRIVATE).edit().putInt("pendingWidth", mode.getPhysicalWidth())
+                .putInt("pendingHeight", mode.getPhysicalHeight()).putFloat("pendingRefresh", mode.getRefreshRate()).apply();
 
         postUi(() -> {
             qualcommDiagnostics = diagnostics;
@@ -487,7 +533,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
                     "Set " + QualcommDisplayController.MODE_OVERRIDE_PROP + "=" + propertyValue
                             + " for display " + display.getDisplayId() + ".\n\n"
                             + plan.diagnosticsSummary + "\n\n"
-                            + "Replug Type-C to make Qualcomm composer initialize the external display with this mode.");
+                            + "Property configured; active output has not been verified. Replug Type-C, then tap Verify active output.");
         });
     }
 

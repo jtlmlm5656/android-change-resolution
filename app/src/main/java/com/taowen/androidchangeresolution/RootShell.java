@@ -54,6 +54,15 @@ final class RootShell {
         throw new IllegalStateException("The selected display is not a connected physical external display.");
     }
 
+    void requireSingleExternalDisplay(int id) throws Exception {
+        requireExternalDisplay(id);
+        int count = 0;
+        for (String line : require("cmd display get-displays").split("\n")) {
+            if (line.trim().startsWith("Display id ") && line.contains("type EXTERNAL")) count++;
+        }
+        if (count != 1) throw new IllegalStateException("Mode control requires exactly one physical external display.");
+    }
+
     static String quote(String value) {
         return "'" + value.replace("'", "'\"'\"'") + "'";
     }

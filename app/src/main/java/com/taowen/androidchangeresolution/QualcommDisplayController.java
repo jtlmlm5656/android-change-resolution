@@ -1,9 +1,7 @@
 package com.taowen.androidchangeresolution;
 
 import android.view.Display;
-import java.util.List;
 import com.taowen.androidchangeresolution.DisplayDiagnostics.DrmMode;
-import com.taowen.androidchangeresolution.DisplayDiagnostics.QualcommConfig;
 import static com.taowen.androidchangeresolution.RootShell.quote;
 
 final class QualcommDisplayController {
@@ -15,71 +13,59 @@ final class QualcommDisplayController {
     }
 
     Plan configure(Display.Mode mode, DisplayDiagnostics diagnostics) throws Exception {
-        Plan plan = createPlan(mode, diagnostics);
-        root.require("setprop " + MODE_OVERRIDE_PROP + " " + quote(plan.propertyValue));
-        if (!plan.propertyValue.equals(root.require("getprop " + MODE_OVERRIDE_PROP))) {
-            throw new IllegalStateException("Qualcomm mode property verification failed.");
+        return configure(mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate(), diagnostics);
+    }
+
+    Plan configure(int width, int height, float refresh, DisplayDiagnostics diagnostics) throws Exception {
+        Plan plan = createPlan(width, height, refresh, diagnostics);
+        plan.previousValue = root.require("getprop " + MODE_OVERRIDE_PROP);
+        try {
+            restore(plan.propertyValue);
+        } catch (Exception failure) {
+            try {
+                restore(plan.previousValue);
+            } catch (Exception rollback) {
+                failure.addSuppressed(rollback);
+                throw new IllegalStateException("Qualcomm property update and restoration failed.", failure);
+            }
+            throw failure;
         }
         return plan;
     }
 
-    private Plan createPlan(Display.Mode mode, DisplayDiagnostics diagnostics) {
-        List<QualcommConfig> matches = diagnostics.matchingConfigs(mode);
-        DrmMode drmMode = diagnostics.bestMatchingDrmMode(mode);
-        if (drmMode == null || drmMode.selector <= 0) {
-            throw new IllegalStateException(
-                    "Could not derive Qualcomm mode selector from DRM connector modes.\n\n"
-                            + "Probe status: " + diagnostics.statusLine() + "\n"
-                            + "DRM: " + diagnostics.drmLine() + "\n"
-                            + "Selected Android mode: " + modeSpec(mode));
+    void restore(String value) throws Exception {
+        root.require("setprop " + MODE_OVERRIDE_PROP + " " + quote(value));
+        if (!value.equals(root.require("getprop " + MODE_OVERRIDE_PROP))) {
+            throw new IllegalStateException("Qualcomm mode property verification failed.");
         }
+    }
 
+    static Plan createPlan(int requestedWidth, int requestedHeight, float requestedRefresh,
+                           DisplayDiagnostics diagnostics) {
+        if (!diagnostics.qualcommModeOverride) {
+            throw new IllegalStateException("No Qualcomm mode-override consumer was detected on this firmware.");
+        }
+        DrmMode drmMode = diagnostics.bestMatchingDrmMode(requestedWidth, requestedHeight, requestedRefresh);
+        if (drmMode == null || !drmMode.selectable()) {
+            throw new IllegalStateException("No matching progressive external DRM timing. Load display diagnostics again.");
+        }
         int width = drmMode.width;
         int height = drmMode.height;
         int refresh = drmMode.refresh;
         int selector = drmMode.selector;
-        if (!matches.isEmpty()) {
-            QualcommConfig config = matches.get(0);
-            if (config.width == width && config.height == height) {
-                refresh = config.roundedRefresh;
-            }
-        }
-
         String propertyValue = width + ":" + height + ":" + refresh + ":"
                 + selector;
         StringBuilder summary = new StringBuilder();
         summary.append("Selector: derived from DRM mode flags. ")
                 .append(drmMode.diagnosticLabel());
-        if (diagnostics.available) {
-            summary.append("\nQTI: ").append(diagnostics.configCountLine())
-                    .append(", ").append(diagnostics.activeConfigLine());
-            if (matches.isEmpty()) {
-                summary.append("\nQTI match: none for ").append(modeSpec(mode))
-                        .append("; using Android mode dimensions.");
-            } else {
-                summary.append("\nQTI match: ");
-                for (int i = 0; i < matches.size(); i++) {
-                    if (i > 0) summary.append(", ");
-                    summary.append("#").append(matches.get(i).index);
-                }
-                if (matches.size() > 1) {
-                    summary.append(" (multiple configs share this size/refresh)");
-                }
-            }
-        } else {
-            summary.append("\nQTI probe unavailable: ")
-                    .append(diagnostics.rawError());
-        }
+        summary.append("\nFirmware consumer: ").append(String.join(", ", diagnostics.propertyConsumers));
         return new Plan(propertyValue, summary.toString());
-    }
-
-    private static String modeSpec(Display.Mode mode) {
-        return mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight() + "@" + Math.round(mode.getRefreshRate());
     }
 
     static final class Plan {
         final String propertyValue;
         final String diagnosticsSummary;
+        String previousValue;
         Plan(String propertyValue, String diagnosticsSummary) {
             this.propertyValue = propertyValue;
             this.diagnosticsSummary = diagnosticsSummary;

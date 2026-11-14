@@ -132,6 +132,131 @@ public class DisplayControlTest {
         assertEquals("'a'\"'\"'b'", RootShell.quote("a'b"));
     }
 
+    @Test public void qualcommPlanDoesNotRequireLegacyQtiClient() {
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.available = false;
+        diagnostics.qualcommModeOverride = true;
+        diagnostics.drmConnectors.get(0).modes.get(0).selector = 10;
+        assertEquals("1920:1080:120:10", QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics).propertyValue);
+    }
+
+    @Test public void qualcommPlanRequiresFirmwareConsumer() {
+        assertThrows(IllegalStateException.class,
+                () -> QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics()));
+    }
+
+    @Test public void qualcommWriteFailureRestoresOriginalProperty() {
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.qualcommModeOverride = true;
+        diagnostics.drmConnectors.get(0).modes.get(0).selector = 10;
+        String[] property = {"1920:1080:60:9"};
+        RootShell root = new RootShell(command -> {
+            if (command.startsWith("getprop")) return new RootShell.Result(0, property[0]);
+            if (command.contains("120:10")) {
+                property[0] = "partially-applied";
+                return new RootShell.Result(1, "failed to set property");
+            }
+            property[0] = "1920:1080:60:9";
+            return new RootShell.Result(0, "");
+        });
+        assertThrows(IllegalStateException.class,
+                () -> new QualcommDisplayController(root).configure(1920, 1080, 120, diagnostics));
+        assertEquals("1920:1080:60:9", property[0]);
+    }
+
+    @Test public void qualcommRestoreVerifiesPropertyReadback() {
+        RootShell root = new RootShell(command -> new RootShell.Result(0, command.startsWith("getprop") ? "wrong" : ""));
+        assertThrows(IllegalStateException.class, () -> new QualcommDisplayController(root).restore(""));
+    }
+
+    @Test public void qualcommNeverUsesInternalOrVirtualModes() {
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.qualcommModeOverride = true;
+        diagnostics.drmConnectors.get(0).external = false;
+        assertThrows(IllegalStateException.class,
+                () -> QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics));
+    }
+
+    @Test public void qualcommRejectsMultipleCardsWithExternalDisplays() {
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.qualcommModeOverride = true;
+        diagnostics.drmConnectors.get(0).card = "/dev/dri/card0";
+        DrmConnector second = new DrmConnector();
+        second.card = "/dev/dri/card1";
+        second.connection = "connected";
+        second.external = true;
+        second.modes.add(timing());
+        diagnostics.drmConnectors.add(second);
+        assertThrows(IllegalStateException.class,
+                () -> QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics));
+    }
+
+    @Test public void qualcommAllowsValidZeroSyncSelectorAndPrefersPreferredTiming() {
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.qualcommModeOverride = true;
+        DrmMode preferred = timing();
+        preferred.type = 8;
+        preferred.index = 5;
+        preferred.flags = 0;
+        preferred.selector = 0;
+        diagnostics.drmConnectors.get(0).modes.add(preferred);
+        assertEquals("1920:1080:120:0", QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics).propertyValue);
+    }
+
+    @Test public void verifiesKernelOutputRatherThanPropertyWrite() {
+        DisplayDiagnostics diagnostics = diagnostics();
+        AndroidDisplayController.Timing target = new AndroidDisplayController.Timing(1920, 1080, 120);
+        assertFalse(AndroidDisplayController.matchesOutput(diagnostics, target));
+        diagnostics.drmConnectors.get(0).activeMode = timing();
+        assertTrue(AndroidDisplayController.matchesOutput(diagnostics, target));
+        diagnostics.drmConnectors.get(0).activeMode.refresh = 60;
+        assertFalse(AndroidDisplayController.matchesOutput(diagnostics, target));
+    }
+
+    @Test public void androidFallbackNeverWritesPersistentPreferences() throws Exception {
+        List<String> commands = new ArrayList<>();
+        RootShell root = new RootShell(command -> {
+            commands.add(command);
+            if (command.equals("cmd display help")) return new RootShell.Result(1, "set-user-preferred-display-mode WIDTH HEIGHT REFRESH DISPLAY_ID STORE_MODE");
+            if (command.equals("cmd display get-displays")) return new RootShell.Result(0, "Display id 3: type EXTERNAL");
+            return new RootShell.Result(0, "");
+        });
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.drmConnectors.get(0).activeMode = timing();
+        new AndroidDisplayController(root, () -> diagnostics).apply(3,
+                new AndroidDisplayController.Timing(1920, 1080, 120), new AndroidDisplayController.Timing(1920, 1080, 60));
+        assertTrue(commands.contains("cmd display set-user-preferred-display-mode 1920 1080 120.0 3 false"));
+        assertFalse(commands.stream().anyMatch(command -> command.contains("clear-user-preferred") || command.endsWith(" true")));
+    }
+
+    @Test public void androidFallbackRefusesFirmwareWithoutTransientModeSupport() {
+        List<String> commands = new ArrayList<>();
+        RootShell root = new RootShell(command -> {
+            commands.add(command);
+            return new RootShell.Result(0, command.endsWith("get-displays") ? "Display id 3: type EXTERNAL"
+                    : "set-user-preferred-display-mode WIDTH HEIGHT REFRESH DISPLAY_ID");
+        });
+        assertThrows(IllegalStateException.class, () -> new AndroidDisplayController(root, DisplayControlTest::diagnostics)
+                .apply(3, new AndroidDisplayController.Timing(1920, 1080, 120), new AndroidDisplayController.Timing(1920, 1080, 60)));
+        assertFalse(commands.stream().anyMatch(command -> command.startsWith("cmd display set-user")));
+    }
+
+    @Test public void androidFallbackRestoresPreviousTemporaryModeOnFailure() {
+        List<String> writes = new ArrayList<>();
+        RootShell root = new RootShell(command -> {
+            if (command.endsWith("get-displays")) return new RootShell.Result(0, "Display id 3: type EXTERNAL");
+            if (command.endsWith("help")) return new RootShell.Result(0, "set-user-preferred-display-mode STORE_MODE");
+            writes.add(command);
+            return new RootShell.Result(command.contains("120.0") ? 1 : 0, "");
+        });
+        DisplayDiagnostics diagnostics = diagnostics();
+        diagnostics.drmConnectors.get(0).activeMode = timing();
+        diagnostics.drmConnectors.get(0).activeMode.refresh = 60;
+        assertThrows(IllegalStateException.class, () -> new AndroidDisplayController(root, () -> diagnostics).apply(3,
+                new AndroidDisplayController.Timing(1920, 1080, 120), new AndroidDisplayController.Timing(1920, 1080, 60)));
+        assertEquals("cmd display set-user-preferred-display-mode 1920 1080 60.0 3 false", writes.get(1));
+    }
+
     private static MediaTekDisplayController controller(FakeDevice device, DisplayDiagnostics diagnostics) {
         return new MediaTekDisplayController(new RootShell(device), () -> diagnostics);
     }

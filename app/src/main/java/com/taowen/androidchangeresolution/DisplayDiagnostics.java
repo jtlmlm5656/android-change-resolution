@@ -14,6 +14,8 @@ final class DisplayDiagnostics {
     private static final double REFRESH_MATCH_TOLERANCE_HZ = 0.5d;
     boolean probed;
     boolean available;
+    boolean qualcommModeOverride;
+    final List<String> propertyConsumers = new ArrayList<>();
     String library = "";
     String error = "";
     String rawOutput = "";
@@ -55,7 +57,14 @@ final class DisplayDiagnostics {
         JSONObject root = new JSONObject(json);
         DisplayDiagnostics diagnostics = new DisplayDiagnostics();
         diagnostics.probed = true;
-        diagnostics.available = root.optBoolean("ok", false);
+        JSONObject client = root.optJSONObject("create");
+        diagnostics.available = root.optBoolean("qtiAvailable", client != null
+                && client.optInt("err", -1) == 0 && client.optBoolean("client", false));
+        JSONObject capabilities = root.optJSONObject("capabilities");
+        if (capabilities != null) {
+            diagnostics.qualcommModeOverride = capabilities.optBoolean("qualcommModeOverride", false);
+            readStringArray(capabilities.optJSONArray("propertyConsumers"), diagnostics.propertyConsumers);
+        }
         diagnostics.library = root.optString("library", "");
         diagnostics.error = root.optString("error", "");
         diagnostics.rawOutput = rawOutput == null ? "" : rawOutput;
@@ -110,17 +119,25 @@ final class DisplayDiagnostics {
             diagnostics.drmAvailable = drmObject.optBoolean("ok", false);
             diagnostics.drmPath = drmObject.optString("path", "");
             diagnostics.drmError = drmObject.optString("error", "");
-            JSONArray connectorsArray = drmObject.optJSONArray("connectors");
-            if (connectorsArray != null) {
-                for (int i = 0; i < connectorsArray.length(); i++) {
-                    JSONObject connectorObject = connectorsArray.optJSONObject(i);
-                    if (connectorObject != null) {
-                        diagnostics.drmConnectors.add(DrmConnector.fromJson(connectorObject));
-                    }
+            readConnectors(drmObject, diagnostics);
+            JSONArray cards = drmObject.optJSONArray("cards");
+            if (cards != null) {
+                for (int i = 0; i < cards.length(); i++) {
+                    JSONObject card = cards.optJSONObject(i);
+                    if (card != null && card.optBoolean("ok", false)) readConnectors(card, diagnostics);
                 }
             }
         }
         return diagnostics;
+    }
+
+    private static void readConnectors(JSONObject drm, DisplayDiagnostics diagnostics) {
+        JSONArray connectors = drm.optJSONArray("connectors");
+        if (connectors == null) return;
+        for (int i = 0; i < connectors.length(); i++) {
+            JSONObject connector = connectors.optJSONObject(i);
+            if (connector != null) diagnostics.drmConnectors.add(DrmConnector.fromJson(connector));
+        }
     }
 
     private static void readStringArray(JSONArray array, List<String> out) {
@@ -147,33 +164,24 @@ final class DisplayDiagnostics {
         return matches;
     }
 
-    DrmMode bestMatchingDrmMode(Display.Mode mode) {
-        if (mode == null) return null;
+    DrmMode bestMatchingDrmMode(int width, int height, float refresh) {
         List<DrmMode> candidates = new ArrayList<>();
+        int connected = 0;
         for (DrmConnector connector : drmConnectors) {
             if (!connector.connectedExternal()) continue;
-            for (DrmMode drmMode : connector.modes) {
-                if (drmMode.matches(mode)) {
-                    candidates.add(drmMode);
-                }
+            connected++;
+            for (DrmMode mode : connector.modes) {
+                if (mode.matches(width, height, refresh)) candidates.add(mode);
             }
         }
-        if (candidates.isEmpty()) {
-            for (DrmConnector connector : drmConnectors) {
-                if (!connector.connected()) continue;
-                for (DrmMode drmMode : connector.modes) {
-                    if (drmMode.matches(mode)) {
-                        candidates.add(drmMode);
-                    }
-                }
-            }
+        if (connected != 1) {
+            throw new IllegalStateException("The global Qualcomm override requires exactly one connected external connector.");
         }
-        if (candidates.isEmpty()) return null;
         candidates.sort(Comparator
-                .comparingInt((DrmMode drmMode) -> drmMode.selector > 0 ? 0 : 1)
-                .thenComparingInt(drmMode -> Math.abs(drmMode.refresh - Math.round(mode.getRefreshRate())))
-                .thenComparingInt(drmMode -> drmMode.index));
-        return candidates.get(0);
+                .comparingDouble((DrmMode mode) -> Math.abs(mode.refresh - refresh))
+                .thenComparingInt(mode -> (mode.type & 8) != 0 ? 0 : 1)
+                .thenComparingInt(mode -> mode.index));
+        return candidates.isEmpty() ? null : candidates.get(0);
     }
 
     String statusLine() {
@@ -316,6 +324,7 @@ final class DisplayDiagnostics {
     static final class DrmConnector {
         int id;
         String name = "";
+        String card = "";
         int type;
         int typeId;
         String connection = "";
@@ -328,6 +337,7 @@ final class DisplayDiagnostics {
         static DrmConnector fromJson(JSONObject object) {
             DrmConnector connector = new DrmConnector();
             connector.id = object.optInt("id", -1);
+            connector.card = object.optString("card", "");
             connector.name = object.optString("name", "");
             connector.type = object.optInt("type", 0);
             connector.typeId = object.optInt("typeId", 0);
@@ -344,6 +354,7 @@ final class DisplayDiagnostics {
                     if (modeObject != null) {
                         DrmMode mode = DrmMode.fromJson(modeObject);
                         mode.connectorName = connector.name;
+                        mode.card = connector.card;
                         connector.modes.add(mode);
                     }
                 }
@@ -361,7 +372,7 @@ final class DisplayDiagnostics {
 
         String format() {
             StringBuilder out = new StringBuilder();
-            out.append(empty(name, "connector#" + id))
+            out.append(card).append("/").append(empty(name, "connector#" + id))
                     .append(" ").append(connection)
                     .append(" type=").append(type)
                     .append(":").append(typeId)
@@ -380,6 +391,7 @@ final class DisplayDiagnostics {
     static final class DrmMode {
         int index;
         String connectorName = "";
+        String card = "";
         String name = "";
         int width;
         int height;
@@ -399,16 +411,17 @@ final class DisplayDiagnostics {
             mode.clock = object.optInt("clock", 0);
             mode.flags = object.optInt("flags", 0);
             mode.type = object.optInt("type", 0);
-            mode.selector = object.optInt("selector", mode.type);
+            mode.selector = object.optInt("selector", mode.flags & 0xf);
             return mode;
         }
 
         boolean matches(Display.Mode mode) {
-            if (mode == null) return false;
-            return width == mode.getPhysicalWidth()
-                    && height == mode.getPhysicalHeight()
-                    && (Math.abs(refresh - mode.getRefreshRate()) <= REFRESH_MATCH_TOLERANCE_HZ
-                    || refresh == Math.round(mode.getRefreshRate()));
+            return mode != null && matches(mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate());
+        }
+
+        boolean matches(int width, int height, float refresh) {
+            return this.width == width && this.height == height
+                    && Math.abs(this.refresh - refresh) <= REFRESH_MATCH_TOLERANCE_HZ;
         }
 
         boolean selectable() {
@@ -420,7 +433,7 @@ final class DisplayDiagnostics {
             return other != null && index == other.index && width == other.width
                     && height == other.height && refresh == other.refresh
                     && clock == other.clock && flags == other.flags
-                    && connectorName.equals(other.connectorName);
+                    && connectorName.equals(other.connectorName) && card.equals(other.card);
         }
 
         String mediaTekConfig() {

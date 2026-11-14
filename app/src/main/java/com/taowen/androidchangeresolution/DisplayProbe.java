@@ -38,9 +38,10 @@ final class DisplayProbe {
         String json = extractJsonObject(result.output);
         DisplayDiagnostics diagnostics;
         if (json.isEmpty()) {
-            diagnostics = DisplayDiagnostics.failed(
-                    "display-probe did not return JSON. exit=" + result.exitCode
-                            + " output=" + trimForDisplay(result.output, 600));
+            diagnostics = readDrm();
+            diagnostics.available = false;
+            diagnostics.error = "Optional QTI probe failed (exit=" + result.exitCode
+                    + "); DRM diagnostics remain available. " + trimForDisplay(result.output, 600);
         } else {
             diagnostics = DisplayDiagnostics.fromJson(json, result.output, result.exitCode);
         }

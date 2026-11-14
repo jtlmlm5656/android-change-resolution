@@ -28,7 +28,7 @@ This backend checks the MediaTek vendor-library property format, the single-exte
 
 Device validation (2026-11-14): vivo V2509A / MT6993 with a Type-C portable monitor switched from 1920x1080@60 to 1920x1080@120 (DRM timing #1, 286000 kHz), then back to automatic 1920x1080@60 (141750 kHz). Both kernel CRTC readback and the monitor's input menu confirmed the refresh rates. No persistent-property values were created. The probe also reports the active kernel CRTC timing alongside Android's mode.
 
-Other display stacks retain the diagnostics UI; mode control is enabled only for the Qualcomm and MediaTek paths described here.
+Outside the MediaTek profile, backend selection uses firmware capabilities rather than manufacturer, model, or Qualcomm chip-name checks. The probe looks for the Qualcomm override property in installed composer/SDM binaries. If that interface is absent, the app can use Android's preferred-mode command only when the firmware explicitly supports non-persistent `STORE_MODE=false` requests. Unsupported stacks retain diagnostics and receive a clear error; the app does not fall back to persistent display settings.
 
 ## Features
 
@@ -57,7 +57,9 @@ su -c 'setprop vendor.display.hdmi_cfg_idx 1920:1080:120:10'
 
 The fourth field is a Qualcomm SDM mode selector, not a config id. The app derives it from the matching connected DRM connector mode's low flag bits. On the tested monitor, `DP-1 1920x1080@120` reports `flags=0x80000a`, so the app writes `1920:1080:120:10`.
 
-On the tested OnePlus 8T Qualcomm display stack, this property causes composer to initialize the external Type-C display at the selected mode after the cable is replugged. Android still sees the full supported mode list; this does not fake or filter EDID.
+On the tested OnePlus 8T and Lenovo Y700 TB321FU / SM8650 display stacks, this property causes composer to initialize the external Type-C display at the selected mode after the cable is replugged. Android still sees the full supported mode list; this does not fake or filter EDID. A successful property write means only that a mode is configured. After replugging, **Verify active output** compares the pending request against the kernel's external CRTC timing. Multiple external displays are rejected because this Qualcomm property is global.
+
+**Restore original display mode** restores the property value captured before the first app override; replug to apply it. Property update failures also attempt to restore the previous value. All Qualcomm property writes are runtime-only; no system files or persistent settings are changed.
 
 ## Qualcomm Diagnostics
 
@@ -70,7 +72,7 @@ When root is granted, the app also extracts and runs an arm64 native probe from 
 - `/system_ext/lib64/libdisplayconfig.system.qti.so`
 - `/system_ext/lib64/libdisplayconfig.qti.so`
 
-All Qualcomm calls are optional and tolerant of device differences. Missing libraries, missing mangled symbols, service errors, or unexpected ABI behavior are reported in the UI as diagnostics. They do not stop the non-root display listing from working.
+All Qualcomm calls are optional and tolerant of device differences. Missing libraries, missing mangled symbols, service errors, or unexpected ABI behavior are reported in the UI as diagnostics. A library loading successfully does not imply that its client service is available. On Y700, the legacy QTI client is unavailable while DRM diagnostics and property mode control work. Mode control uses the independent DRM probe; optional QTI probe failures cannot block it.
 
 The probe currently tries:
 
@@ -79,7 +81,7 @@ The probe currently tries:
 - `GetActiveConfig(DISPLAY_EXTERNAL)`
 - `GetDisplayAttributes(config, DISPLAY_EXTERNAL)`
 - `IsSupportedConfigSwitch(active, config)` when available
-- DRM `/dev/dri/card0` connector and mode enumeration, including mode `flags`, `type`, and derived selector
+- DRM `/dev/dri/card*` enumeration with per-card errors, connector identity, mode `flags`, `type`, derived selector, and active CRTC timing
 
 The app also records root-side system diagnostics such as the current `vendor.display.hdmi_cfg_idx`, composer PID, and DRM DP/HDMI connector status/modes.
 
@@ -106,6 +108,7 @@ The build locates the installed NDK through `ANDROID_HOME` or `ANDROID_SDK_ROOT`
 - `MainActivity`: display UI, selection state, and worker-to-UI callbacks.
 - `DisplayProbe` / `DisplayDiagnostics`: native probe extraction, JSON parsing, DRM timings, and optional Qualcomm config diagnostics.
 - `QualcommDisplayController`: Qualcomm mode-selector planning and property verification.
+- `AndroidDisplayController`: optional chip-independent transient mode requests, kernel verification, and restoration after failure.
 - `MediaTekDisplayController`: monitor/topology validation and explicit display-service restart.
 - `MemoryProperties`: memory-only `resetprop` transactions, verification, and rollback, including absent properties.
 - `RootShell`: bounded root commands and physical external-display validation.
