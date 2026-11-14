@@ -11,275 +11,172 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import static org.junit.Assert.*;
 
-/** Regression coverage for temporary-property safety and vendor timing validation. */
 public class DisplayControlTest {
-    @Test public void formatsRefreshPeriodWithoutConfusingModeIndexWithSelector() {
+    static final String QTI = "vendor.display.hdmi_cfg_idx";
+    static final String MTK_CONFIG = "persist.vendor.hwcomposer.boot_display_config.display_1";
+    static final String MTK_STATE = "persist.vendor.hwcomposer.boot_display_config.state.display_1";
+
+    @Test public void profilesDifferOnlyInPropertyEncodingAndActivation() {
         DrmMode mode = timing();
-        assertEquals("1_1920x1080@8333333", mode.mediaTekConfig());
-        mode.index = 0;
-        mode.refresh = 60;
-        assertEquals("0_1920x1080@16666667", mode.mediaTekConfig());
+        mode.flags = 0x80000a;
+        assertEquals("1920:1080:120:10", DisplayController.Profile.QUALCOMM.values(mode).get(QTI));
+        assertEquals("1_1920x1080@8333333", DisplayController.Profile.MEDIATEK.values(mode).get(MTK_CONFIG));
+        assertFalse(DisplayController.Profile.QUALCOMM.restartRequired);
+        assertTrue(DisplayController.Profile.MEDIATEK.restartRequired);
     }
 
-    @Test public void refusesUnsupportedScanTypesAndInvalidTimings() {
-        DrmMode mode = timing();
-        mode.flags = 16;
-        assertThrows(IllegalArgumentException.class, mode::mediaTekConfig);
-        mode.flags = 32;
-        assertFalse(mode.selectable());
-        mode.flags = 0;
-        mode.refresh = 0;
-        assertFalse(mode.selectable());
+    @Test public void detectionUsesFirmwareEvidenceAndRejectsAmbiguity() {
+        DisplayDiagnostics d = diagnostics(false);
+        assertEquals(DisplayController.Profile.QUALCOMM, DisplayController.Profile.detect(d));
+        d.mediatekModeOverride = true;
+        assertThrows(IllegalStateException.class, () -> DisplayController.Profile.detect(d));
+        d.qualcommModeOverride = false;
+        assertEquals(DisplayController.Profile.MEDIATEK, DisplayController.Profile.detect(d));
+        d.mediatekModeOverride = false;
+        assertThrows(IllegalStateException.class, () -> DisplayController.Profile.detect(d));
     }
 
-    @Test public void preservesDistinctTimingsWithSameResolutionAndRefresh() {
-        DrmMode first = timing();
-        DrmMode second = timing();
-        assertTrue(first.sameTiming(second));
-        second.clock++;
-        assertFalse(first.sameTiming(second));
-        second = timing();
-        second.connectorName = "DP-2";
-        assertFalse(first.sameTiming(second));
+    @Test public void bothProfilesUseSameMemoryTransactionAndRestoreAbsentKeys() throws Exception {
+        for (boolean mtk : new boolean[]{false, true}) {
+            FakeDevice device = new FakeDevice();
+            device.quietMissing = !mtk;
+            DisplayController controller = controller(device, diagnostics(mtk));
+            DisplayController.Plan plan = controller.configure(3, timing());
+            assertFalse(device.memory.isEmpty());
+            controller.restore(plan.profile, plan.previous);
+            assertTrue(device.memory.isEmpty());
+            assertTrue(device.writes.stream().allMatch(command -> command.contains(" -n ")));
+            assertTrue(device.stored.isEmpty());
+        }
     }
 
-    @Test public void allowsSuccessfulDiagnosticErrorCounters() throws Exception {
-        RootShell root = new RootShell(command -> new RootShell.Result(0, "Result Error No: 0\nDisplay(1), active_config 0"));
-        assertTrue(root.require("dumpsys SurfaceFlinger").contains("Display(1)"));
-    }
-
-    @Test public void rejectsShellErrorsAndInternalOrVirtualTargets() {
-        RootShell root = new RootShell(command -> new RootShell.Result(0, "Error: unsupported mode"));
-        assertThrows(IllegalStateException.class, () -> root.require("command"));
+    @Test public void restoresOriginalMemoryValuesInsteadOfReadingPersistentStorage() throws Exception {
         FakeDevice device = new FakeDevice();
-        RootShell shell = new RootShell(device);
-        assertThrows(IllegalStateException.class, () -> shell.requireExternalDisplay(0));
-        assertThrows(IllegalStateException.class, () -> shell.requireExternalDisplay(4));
+        device.memory.put(QTI, "original-runtime-value");
+        device.stored.put(QTI, "different-stored-value");
+        DisplayController controller = controller(device, diagnostics(false));
+        DisplayController.Plan plan = controller.configure(3, timing());
+        controller.restore(plan.profile, plan.previous);
+        assertEquals("original-runtime-value", device.memory.get(QTI));
+        assertEquals("different-stored-value", device.stored.get(QTI));
     }
 
-    @Test public void writesAndRestoresOnlyMemoryProperties() throws Exception {
-        FakeDevice device = new FakeDevice();
-        device.stored.put(MediaTekDisplayController.CONFIG, "original");
-        MediaTekDisplayController controller = controller(device, diagnostics());
-        assertEquals("1_1920x1080@8333333", controller.configure(3, timing()));
-        assertEquals("ENABLE", device.memory.get(MediaTekDisplayController.STATE));
-        controller.restore();
-        assertEquals("original", device.memory.get(MediaTekDisplayController.CONFIG));
-        assertFalse(device.memory.containsKey(MediaTekDisplayController.STATE));
-        assertEquals(1, device.stored.size());
-        assertEquals("original", device.stored.get(MediaTekDisplayController.CONFIG));
-        assertTrue(device.writes.stream().allMatch(command -> command.contains(" -n ")));
-        assertFalse(device.writes.stream().anyMatch(command -> command.contains(" -p ") || command.startsWith("setprop")));
-    }
-
-    @Test public void rollsBackBothValuesIncludingOriginallyAbsentProperties() throws Exception {
+    @Test public void sharedTransactionRollsBackAllKeysOnFailure() {
         FakeDevice device = new FakeDevice();
         device.failEnable = true;
-        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics()).configure(3, timing()));
+        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics(true)).configure(3, timing()));
         assertTrue(device.memory.isEmpty());
     }
 
-    @Test public void restoringAlreadyAutomaticModeDoesNotDeleteMissingProperties() throws Exception {
+    @Test public void emptyOriginalValueRemainsPresentAfterRestore() throws Exception {
         FakeDevice device = new FakeDevice();
-        MediaTekDisplayController controller = controller(device, diagnostics());
-        controller.restore();
-        controller.restore();
-        assertTrue(device.writes.isEmpty());
-        assertTrue(device.memory.isEmpty());
+        device.memory.put(QTI, "");
+        DisplayController controller = controller(device, diagnostics(false));
+        DisplayController.Plan plan = controller.configure(3, timing());
+        controller.restore(plan.profile, plan.previous);
+        assertTrue(device.memory.containsKey(QTI));
+        assertEquals("", device.memory.get(QTI));
     }
 
-    @Test public void rollsBackExistingValuesInsteadOfClearingThem() throws Exception {
+    @Test public void sharedRollbackPreservesExistingValues() {
         FakeDevice device = new FakeDevice();
-        device.memory.put(MediaTekDisplayController.CONFIG, "previous");
-        device.memory.put(MediaTekDisplayController.STATE, "DISABLE");
+        device.memory.put(MTK_CONFIG, "previous");
+        device.memory.put(MTK_STATE, "DISABLE");
         device.failEnable = true;
-        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics()).configure(3, timing()));
-        assertEquals("previous", device.memory.get(MediaTekDisplayController.CONFIG));
-        assertEquals("DISABLE", device.memory.get(MediaTekDisplayController.STATE));
+        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics(true)).configure(3, timing()));
+        assertEquals("previous", device.memory.get(MTK_CONFIG));
+        assertEquals("DISABLE", device.memory.get(MTK_STATE));
     }
 
-    @Test public void refusesChangedMonitorBeforeWritingProperties() {
+    @Test public void refusesChangedTimingsBeforePropertyWrites() {
         FakeDevice device = new FakeDevice();
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.drmConnectors.get(0).modes.get(0).clock++;
-        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics).configure(3, timing()));
+        DisplayDiagnostics d = diagnostics(false);
+        d.external().modes.get(0).clock++;
+        assertThrows(IllegalStateException.class, () -> controller(device, d).configure(3, timing()));
         assertTrue(device.writes.isEmpty());
     }
 
-    @Test public void refusesMultipleExternalConnectorsBeforeWritingProperties() {
+    @Test public void refusesMultipleExternalCards() {
+        DisplayDiagnostics d = diagnostics(false);
+        d.drmConnectors.add(d.drmConnectors.get(0));
+        assertThrows(IllegalStateException.class, d::external);
+    }
+
+    @Test public void excludesVirtualAndInternalConnectors() {
+        DisplayDiagnostics d = diagnostics(false);
+        d.drmConnectors.get(0).external = false;
+        assertThrows(IllegalStateException.class, d::external);
+    }
+
+    @Test public void refusesUnknownRestoreKeysBeforeRootWrites() {
         FakeDevice device = new FakeDevice();
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.drmConnectors.add(diagnostics.drmConnectors.get(0));
-        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics).configure(3, timing()));
+        Map<String, String> invalid = new HashMap<>();
+        invalid.put("persist.other.setting", "1");
+        assertThrows(IllegalArgumentException.class,
+                () -> controller(device, diagnostics(false)).restore(DisplayController.Profile.QUALCOMM, invalid));
         assertTrue(device.writes.isEmpty());
     }
 
-    @Test public void refusesUnexpectedComposerTopologyBeforeWritingProperties() {
-        FakeDevice device = new FakeDevice();
-        device.dump += "\nDisplay(2), active_config 0";
-        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics()).configure(3, timing()));
-        assertTrue(device.writes.isEmpty());
-    }
-
-    @Test public void refusesMissingResetpropWithoutPersistentFallback() {
+    @Test public void refusesMissingResetpropWithoutFallback() {
         FakeDevice device = new FakeDevice();
         device.hasResetprop = false;
-        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics()).configure(3, timing()));
+        assertThrows(IllegalStateException.class, () -> controller(device, diagnostics(false)).configure(3, timing()));
         assertTrue(device.writes.isEmpty());
     }
 
-    @Test public void quotesShellArguments() {
-        assertEquals("'a'\"'\"'b'", RootShell.quote("a'b"));
+    @Test public void verifiesKernelOutputNotPropertyReadback() {
+        DisplayDiagnostics d = diagnostics(false);
+        assertFalse(DisplayController.matchesOutput(d, 1920, 1080, 120));
+        d.external().activeMode = timing();
+        assertTrue(DisplayController.matchesOutput(d, 1920, 1080, 120));
+        d.external().activeMode.refresh = 60;
+        assertFalse(DisplayController.matchesOutput(d, 1920, 1080, 120));
     }
 
-    @Test public void qualcommPlanDoesNotRequireLegacyQtiClient() {
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.available = false;
-        diagnostics.qualcommModeOverride = true;
-        diagnostics.drmConnectors.get(0).modes.get(0).selector = 10;
-        assertEquals("1920:1080:120:10", QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics).propertyValue);
+    @Test public void invalidScanModesAndCardIdentityAreChecked() {
+        DrmMode mode = timing();
+        mode.flags = 16;
+        DrmMode invalid = mode;
+        assertThrows(IllegalArgumentException.class, () -> DisplayController.Profile.QUALCOMM.values(invalid));
+        DrmMode other = timing();
+        mode = timing();
+        other.card = "/dev/dri/card1";
+        assertFalse(mode.sameTiming(other));
     }
 
-    @Test public void qualcommPlanRequiresFirmwareConsumer() {
-        assertThrows(IllegalStateException.class,
-                () -> QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics()));
+    @Test public void successfulErrorCountersAreNotShellFailures() throws Exception {
+        RootShell root = new RootShell(command -> new RootShell.Result(0, "Result Error No: 0"));
+        assertEquals("Result Error No: 0", root.require("dumpsys SurfaceFlinger"));
     }
 
-    @Test public void qualcommWriteFailureRestoresOriginalProperty() {
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.qualcommModeOverride = true;
-        diagnostics.drmConnectors.get(0).modes.get(0).selector = 10;
-        String[] property = {"1920:1080:60:9"};
-        RootShell root = new RootShell(command -> {
-            if (command.startsWith("getprop")) return new RootShell.Result(0, property[0]);
-            if (command.contains("120:10")) {
-                property[0] = "partially-applied";
-                return new RootShell.Result(1, "failed to set property");
-            }
-            property[0] = "1920:1080:60:9";
-            return new RootShell.Result(0, "");
-        });
-        assertThrows(IllegalStateException.class,
-                () -> new QualcommDisplayController(root).configure(1920, 1080, 120, diagnostics));
-        assertEquals("1920:1080:60:9", property[0]);
+    @Test public void restoringAlreadyAbsentKeysIsIdempotent() throws Exception {
+        FakeDevice device = new FakeDevice();
+        Map<String, String> values = new HashMap<>();
+        values.put(QTI, null);
+        DisplayController controller = controller(device, diagnostics(false));
+        controller.restore(DisplayController.Profile.QUALCOMM, values);
+        controller.restore(DisplayController.Profile.QUALCOMM, values);
+        assertTrue(device.writes.isEmpty());
     }
 
-    @Test public void qualcommRestoreVerifiesPropertyReadback() {
-        RootShell root = new RootShell(command -> new RootShell.Result(0, command.startsWith("getprop") ? "wrong" : ""));
-        assertThrows(IllegalStateException.class, () -> new QualcommDisplayController(root).restore(""));
-    }
-
-    @Test public void qualcommNeverUsesInternalOrVirtualModes() {
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.qualcommModeOverride = true;
-        diagnostics.drmConnectors.get(0).external = false;
-        assertThrows(IllegalStateException.class,
-                () -> QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics));
-    }
-
-    @Test public void qualcommRejectsMultipleCardsWithExternalDisplays() {
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.qualcommModeOverride = true;
-        diagnostics.drmConnectors.get(0).card = "/dev/dri/card0";
-        DrmConnector second = new DrmConnector();
-        second.card = "/dev/dri/card1";
-        second.connection = "connected";
-        second.external = true;
-        second.modes.add(timing());
-        diagnostics.drmConnectors.add(second);
-        assertThrows(IllegalStateException.class,
-                () -> QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics));
-    }
-
-    @Test public void qualcommAllowsValidZeroSyncSelectorAndPrefersPreferredTiming() {
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.qualcommModeOverride = true;
-        DrmMode preferred = timing();
-        preferred.type = 8;
-        preferred.index = 5;
-        preferred.flags = 0;
-        preferred.selector = 0;
-        diagnostics.drmConnectors.get(0).modes.add(preferred);
-        assertEquals("1920:1080:120:0", QualcommDisplayController.createPlan(1920, 1080, 120, diagnostics).propertyValue);
-    }
-
-    @Test public void verifiesKernelOutputRatherThanPropertyWrite() {
-        DisplayDiagnostics diagnostics = diagnostics();
-        AndroidDisplayController.Timing target = new AndroidDisplayController.Timing(1920, 1080, 120);
-        assertFalse(AndroidDisplayController.matchesOutput(diagnostics, target));
-        diagnostics.drmConnectors.get(0).activeMode = timing();
-        assertTrue(AndroidDisplayController.matchesOutput(diagnostics, target));
-        diagnostics.drmConnectors.get(0).activeMode.refresh = 60;
-        assertFalse(AndroidDisplayController.matchesOutput(diagnostics, target));
-    }
-
-    @Test public void androidFallbackNeverWritesPersistentPreferences() throws Exception {
-        List<String> commands = new ArrayList<>();
-        RootShell root = new RootShell(command -> {
-            commands.add(command);
-            if (command.equals("cmd display help")) return new RootShell.Result(1, "set-user-preferred-display-mode WIDTH HEIGHT REFRESH DISPLAY_ID STORE_MODE");
-            if (command.equals("cmd display get-displays")) return new RootShell.Result(0, "Display id 3: type EXTERNAL");
-            return new RootShell.Result(0, "");
-        });
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.drmConnectors.get(0).activeMode = timing();
-        new AndroidDisplayController(root, () -> diagnostics).apply(3,
-                new AndroidDisplayController.Timing(1920, 1080, 120), new AndroidDisplayController.Timing(1920, 1080, 60));
-        assertTrue(commands.contains("cmd display set-user-preferred-display-mode 1920 1080 120.0 3 false"));
-        assertFalse(commands.stream().anyMatch(command -> command.contains("clear-user-preferred") || command.endsWith(" true")));
-    }
-
-    @Test public void androidFallbackRefusesFirmwareWithoutTransientModeSupport() {
-        List<String> commands = new ArrayList<>();
-        RootShell root = new RootShell(command -> {
-            commands.add(command);
-            return new RootShell.Result(0, command.endsWith("get-displays") ? "Display id 3: type EXTERNAL"
-                    : "set-user-preferred-display-mode WIDTH HEIGHT REFRESH DISPLAY_ID");
-        });
-        assertThrows(IllegalStateException.class, () -> new AndroidDisplayController(root, DisplayControlTest::diagnostics)
-                .apply(3, new AndroidDisplayController.Timing(1920, 1080, 120), new AndroidDisplayController.Timing(1920, 1080, 60)));
-        assertFalse(commands.stream().anyMatch(command -> command.startsWith("cmd display set-user")));
-    }
-
-    @Test public void androidFallbackRestoresPreviousTemporaryModeOnFailure() {
-        List<String> writes = new ArrayList<>();
-        RootShell root = new RootShell(command -> {
-            if (command.endsWith("get-displays")) return new RootShell.Result(0, "Display id 3: type EXTERNAL");
-            if (command.endsWith("help")) return new RootShell.Result(0, "set-user-preferred-display-mode STORE_MODE");
-            writes.add(command);
-            return new RootShell.Result(command.contains("120.0") ? 1 : 0, "");
-        });
-        DisplayDiagnostics diagnostics = diagnostics();
-        diagnostics.drmConnectors.get(0).activeMode = timing();
-        diagnostics.drmConnectors.get(0).activeMode.refresh = 60;
-        assertThrows(IllegalStateException.class, () -> new AndroidDisplayController(root, () -> diagnostics).apply(3,
-                new AndroidDisplayController.Timing(1920, 1080, 120), new AndroidDisplayController.Timing(1920, 1080, 60)));
-        assertEquals("cmd display set-user-preferred-display-mode 1920 1080 60.0 3 false", writes.get(1));
-    }
-
-    private static MediaTekDisplayController controller(FakeDevice device, DisplayDiagnostics diagnostics) {
-        return new MediaTekDisplayController(new RootShell(device), () -> diagnostics);
+    private static DisplayController controller(FakeDevice device, DisplayDiagnostics d) {
+        return new DisplayController(new RootShell(device), () -> d);
     }
 
     private static DrmMode timing() {
         DrmMode mode = new DrmMode();
-        mode.index = 1;
-        mode.connectorName = "DP-1";
-        mode.width = 1920;
-        mode.height = 1080;
-        mode.refresh = 120;
-        mode.clock = 286000;
-        mode.flags = 10;
+        mode.index = 1; mode.connectorName = "DP-1"; mode.card = "/dev/dri/card0";
+        mode.width = 1920; mode.height = 1080; mode.refresh = 120; mode.clock = 286000; mode.flags = 10;
         return mode;
     }
 
-    private static DisplayDiagnostics diagnostics() {
+    private static DisplayDiagnostics diagnostics(boolean mtk) {
         DisplayDiagnostics result = new DisplayDiagnostics();
+        result.qualcommModeOverride = !mtk;
+        result.mediatekModeOverride = mtk;
         DrmConnector connector = new DrmConnector();
-        connector.external = true;
-        connector.connection = "connected";
-        connector.modes.add(timing());
-        result.drmConnectors.add(connector);
+        connector.external = true; connector.connection = "connected";
+        connector.modes.add(timing()); result.drmConnectors.add(connector);
         return result;
     }
 
@@ -290,6 +187,7 @@ public class DisplayControlTest {
         String dump = "Result Error No: 0\nDisplay(1), active_config 0";
         boolean failEnable;
         boolean hasResetprop = true;
+        boolean quietMissing;
 
         @Override public RootShell.Result run(String command) {
             if (command.equals("cmd display get-displays")) {
@@ -317,7 +215,7 @@ public class DisplayControlTest {
             Map<String, String> values = args.get(1).equals("-P") ? stored : memory;
             String name = args.get(args.size() - 1);
             return values.containsKey(name) ? ok(values.get(name))
-                    : new RootShell.Result(1, "resetprop: " + name + " not found");
+                    : new RootShell.Result(1, quietMissing ? "" : "resetprop: " + name + " not found");
         }
 
         private RootShell.Result ok(String output) { return new RootShell.Result(0, output); }

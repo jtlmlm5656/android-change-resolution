@@ -1,5 +1,8 @@
 package com.taowen.androidchangeresolution;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /** Edits Android's in-memory property area, never persistent-property storage. */
 final class MemoryProperties {
     private final RootShell root;
@@ -20,13 +23,10 @@ final class MemoryProperties {
         return readValue(result, property);
     }
 
-    String readStored(String property) throws Exception {
-        return readValue(root.run(resetprop + " -P " + RootShell.quote(property)), property);
-    }
-
     private String readValue(RootShell.Result result, String property) {
         if (result.exitCode == 0) return result.output.trim();
-        if (result.exitCode == 1 && result.output.trim().equals("resetprop: " + property + " not found")) return null;
+        if (result.exitCode == 1 && (result.output.trim().isEmpty()
+                || result.output.trim().equals("resetprop: " + property + " not found"))) return null;
         throw new IllegalStateException("Cannot read property " + property + ": " + result.output.trim());
     }
 
@@ -42,29 +42,22 @@ final class MemoryProperties {
         }
     }
 
-    /** Both values are restored if either write fails, including originally absent keys. */
-    void writePair(String first, String firstValue, String second, String secondValue) throws Exception {
-        String previousFirst = read(first);
-        String previousSecond = read(second);
+    /** Shared transaction for any property profile; absent keys remain absent on rollback. */
+    Map<String, String> update(Map<String, String> values) throws Exception {
+        Map<String, String> previous = new LinkedHashMap<>();
+        for (String key : values.keySet()) previous.put(key, read(key));
         try {
-            write(first, firstValue);
-            write(second, secondValue);
+            for (Map.Entry<String, String> entry : values.entrySet()) write(entry.getKey(), entry.getValue());
         } catch (Exception failure) {
-            try {
-                write(first, previousFirst);
-            } catch (Exception rollback) {
-                failure.addSuppressed(rollback);
-            }
-            try {
-                write(second, previousSecond);
-            } catch (Exception rollback) {
-                failure.addSuppressed(rollback);
+            for (Map.Entry<String, String> entry : previous.entrySet()) {
+                try { write(entry.getKey(), entry.getValue()); }
+                catch (Exception rollback) { failure.addSuppressed(rollback); }
             }
             if (failure.getSuppressed().length != 0) {
-                throw new IllegalStateException("Temporary mode update and rollback failed. "
-                        + "Restore the monitor preference before restarting the display service.", failure);
+                throw new IllegalStateException("Property update and rollback failed. Restore before applying the mode.", failure);
             }
             throw failure;
         }
+        return previous;
     }
 }

@@ -21,31 +21,10 @@ final class DisplayProbe {
     DisplayDiagnostics readDrm() throws Exception {
         String path = ensureExecutable();
         String output = root.require("chmod 700 " + quote(path) + " && " + quote(path) + " drm");
-        DisplayDiagnostics diagnostics = DisplayDiagnostics.fromJson(extractJsonObject(output), output, 0);
+        DisplayDiagnostics diagnostics = DisplayDiagnostics.fromJson(extractJsonObject(output));
         if (!diagnostics.drmAvailable) {
             throw new IllegalStateException("DRM probe failed: " + diagnostics.drmLine());
         }
-        return diagnostics;
-    }
-
-    DisplayDiagnostics readQualcomm() throws Exception {
-        String probePath = ensureExecutable();
-        String command = "chmod 700 " + quote(probePath)
-                + " && LD_LIBRARY_PATH=/vendor/lib64:/system_ext/lib64 "
-                + quote(probePath) + " diag external";
-        RootShell.Result result = root.run(command);
-
-        String json = extractJsonObject(result.output);
-        DisplayDiagnostics diagnostics;
-        if (json.isEmpty()) {
-            diagnostics = readDrm();
-            diagnostics.available = false;
-            diagnostics.error = "Optional QTI probe failed (exit=" + result.exitCode
-                    + "); DRM diagnostics remain available. " + trimForDisplay(result.output, 600);
-        } else {
-            diagnostics = DisplayDiagnostics.fromJson(json, result.output, result.exitCode);
-        }
-        diagnostics.extraDiagnostics = collectRootDisplayDiagnostics();
         return diagnostics;
     }
 
@@ -81,32 +60,6 @@ final class DisplayProbe {
         return out.getAbsolutePath();
     }
 
-    private String collectRootDisplayDiagnostics() {
-        String command = "printf 'property=" + QualcommDisplayController.MODE_OVERRIDE_PROP + "='"
-                + "; getprop " + quote(QualcommDisplayController.MODE_OVERRIDE_PROP)
-                + "; printf 'composerPid='"
-                + "; pidof vendor.qti.hardware.display.composer-service 2>/dev/null"
-                + " || pidof android.hardware.graphics.composer 2>/dev/null || true"
-                + "; for d in /sys/class/drm/card*-DP-* /sys/class/drm/card*-HDMI-*; do"
-                + " [ -e \"$d/status\" ] || continue;"
-                + " name=${d##*/};"
-                + " status=$(cat \"$d/status\" 2>/dev/null || true);"
-                + " enabled=$(cat \"$d/enabled\" 2>/dev/null || true);"
-                + " modes=$(tr '\\n' ',' < \"$d/modes\" 2>/dev/null | sed 's/,$//' || true);"
-                + " printf '\\n%s status=%s enabled=%s modes=%s' \"$name\" \"$status\" \"$enabled\" \"$modes\";"
-                + " done";
-        try {
-            RootShell.Result result = root.run(command);
-            String value = result.output.trim();
-            if (result.exitCode != 0) {
-                value = "exit=" + result.exitCode + " " + value;
-            }
-            return trimForDisplay(value, 1600);
-        } catch (Exception e) {
-            return "extra diagnostics failed: " + e.getMessage();
-        }
-    }
-
     private String extractJsonObject(String output) {
         int start = output.indexOf('{');
         int end = output.lastIndexOf('}');
@@ -116,7 +69,4 @@ final class DisplayProbe {
         return output.substring(start, end + 1);
     }
 
-    private static String trimForDisplay(String value, int limit) {
-        return value.length() <= limit ? value : value.substring(0, limit) + " ... truncated";
-    }
 }

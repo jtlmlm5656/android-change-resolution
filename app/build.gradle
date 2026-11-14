@@ -69,7 +69,6 @@ def buildDisplayProbeTask = tasks.register("buildDisplayProbe", BuildDisplayProb
                 "-pie",
                 "-static-libstdc++",
                 probeSource.absolutePath,
-                "-ldl",
                 "-o",
                 probeOutput.absolutePath
     }

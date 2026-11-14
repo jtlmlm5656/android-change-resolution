@@ -7,7 +7,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -26,8 +25,6 @@ import android.widget.TextView;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -37,31 +34,25 @@ import java.util.concurrent.Executors;
 
 import com.taowen.androidchangeresolution.DisplayDiagnostics.DrmConnector;
 import com.taowen.androidchangeresolution.DisplayDiagnostics.DrmMode;
-import com.taowen.androidchangeresolution.DisplayDiagnostics.QualcommConfig;
 
 public class MainActivity extends Activity implements DisplayManager.DisplayListener {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Map<Integer, Display.Mode> selectedModes = new HashMap<>();
-    private final Map<Integer, Integer> selectedDrmModes = new HashMap<>();
-
     private final RootShell root = new RootShell();
     private DisplayProbe probe;
-    private MediaTekDisplayController mediaTek;
-    private final QualcommDisplayController qualcomm = new QualcommDisplayController(root);
-
+    private DisplayController controller;
     private DisplayManager displayManager;
     private LinearLayout displayContainer;
     private TextView statusView;
-    private DisplayDiagnostics qualcommDiagnostics = DisplayDiagnostics.notProbed();
-    private DisplayDiagnostics mediaTekDiagnostics = DisplayDiagnostics.notProbed();
+    private DisplayDiagnostics diagnostics = DisplayDiagnostics.notProbed();
+    private DrmMode selected;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         probe = new DisplayProbe(this, root);
-        mediaTek = new MediaTekDisplayController(root, probe::readDrm);
+        controller = new DisplayController(root, probe::readDrm);
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         setContentView(createContentView());
         refreshDisplays("Ready");
@@ -92,9 +83,8 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
 
     @Override
     public void onDisplayRemoved(int displayId) {
-        selectedModes.remove(displayId);
-        selectedDrmModes.remove(displayId);
-        mediaTekDiagnostics = DisplayDiagnostics.notProbed();
+        selected = null;
+        diagnostics = DisplayDiagnostics.notProbed();
         refreshDisplays("Display removed: " + displayId);
     }
 
@@ -149,15 +139,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         displayContainer.removeAllViews();
 
         for (Display display : displays) {
-            ensureSelectedMode(display);
             displayContainer.addView(createDisplayPanel(display));
-        }
-    }
-
-    private void ensureSelectedMode(Display display) {
-        Display.Mode selected = selectedModes.get(display.getDisplayId());
-        if (selected == null || !containsMode(display.getSupportedModes(), selected)) {
-            selectedModes.put(display.getDisplayId(), display.getMode());
         }
     }
 
@@ -220,354 +202,124 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         addSectionLabel(panel, "Current mode");
         addKeyValue(panel, "Mode", formatMode(current));
 
-        if (isMediaTekDevice()) {
-            addMediaTekControls(panel, display);
-            return panel;
-        }
-
-        addDisplayDiagnostics(panel, current);
-
-        addSectionLabel(panel, "Supported modes");
-        RadioGroup modeGroup = new RadioGroup(this);
-        modeGroup.setOrientation(RadioGroup.VERTICAL);
-        modeGroup.setPadding(0, dp(2), 0, dp(8));
-        panel.addView(modeGroup);
-
-        Map<Integer, Display.Mode> radioModes = new HashMap<>();
-        Display.Mode selected = selectedModes.get(display.getDisplayId());
-        List<Display.Mode> modes = sortedModes(display.getSupportedModes());
-        for (Display.Mode mode : modes) {
-            RadioButton radio = new RadioButton(this);
-            int radioId = View.generateViewId();
-            radio.setId(radioId);
-            radio.setText(formatMode(mode) + (sameModeId(mode, current) ? "  current" : ""));
-            radio.setTextColor(color(R.color.text_primary));
-            radio.setTextSize(14);
-            radio.setPadding(0, dp(2), 0, dp(2));
-            radioModes.put(radioId, mode);
-            modeGroup.addView(radio);
-            if (sameModeId(mode, selected)) {
-                modeGroup.check(radioId);
-            }
-        }
-
-        modeGroup.setOnCheckedChangeListener((group, checkedId) -> {
-            Display.Mode mode = radioModes.get(checkedId);
-            if (mode != null) {
-                selectedModes.put(display.getDisplayId(), mode);
-            }
-        });
-
-        Button applyButton = primaryButton("Set selected mode");
-        applyButton.setOnClickListener(v -> {
-            Display.Mode mode = selectedModes.get(display.getDisplayId());
-            if (mode == null) {
-                showMessage("No mode selected", "Select one display mode first.");
-                return;
-            }
-            beginForceMode(display, mode);
-        });
-        panel.addView(applyButton);
-        Button verify = compactButton("Verify active output");
-        verify.setOnClickListener(v -> executor.execute(() -> {
-            try {
-                root.ensureAvailable();
-                DisplayDiagnostics diagnostics = probe.readDrm();
-                android.content.SharedPreferences pending = getPreferences(MODE_PRIVATE);
-                if (!pending.contains("pendingWidth")) throw new IllegalStateException("No pending mode request to verify.");
-                AndroidDisplayController.Timing target = new AndroidDisplayController.Timing(
-                        pending.getInt("pendingWidth", 0), pending.getInt("pendingHeight", 0), pending.getFloat("pendingRefresh", 0));
-                if (!AndroidDisplayController.matchesOutput(diagnostics, target)) {
-                    throw new IllegalStateException("Kernel output does not match the requested mode yet. Replug the external display and retry.");
-                }
-                postUi(() -> {
-                    qualcommDiagnostics = diagnostics;
-                    refreshDisplays("Kernel output verified");
-                    showMessage("Output verified", target.width + "x" + target.height + " @ " + target.refresh + " Hz");
-                });
-            } catch (Exception e) {
-                postUi(() -> showError("Output verification failed", e));
-            }
-        }));
-        panel.addView(verify);
-        Button restore = compactButton("Restore original display mode");
-        restore.setOnClickListener(v -> executor.execute(() -> {
-            try {
-                root.ensureAvailable();
-                android.content.SharedPreferences preferences = getPreferences(MODE_PRIVATE);
-                if (!preferences.contains("previousOverride")) {
-                    throw new IllegalStateException("No saved property override to restore.");
-                }
-                qualcomm.restore(preferences.getString("previousOverride", ""));
-                preferences.edit().remove("previousOverride").remove("pendingWidth")
-                        .remove("pendingHeight").remove("pendingRefresh").apply();
-                postUi(() -> showMessage("Original preference restored", "Replug the external display to apply the original mode selection."));
-            } catch (Exception e) {
-                postUi(() -> showError("Restore failed", e));
-            }
-        }));
-        panel.addView(restore);
-
+        addModeControls(panel, display);
         return panel;
     }
 
-    private void addDisplayDiagnostics(LinearLayout panel, Display.Mode current) {
-        addSectionLabel(panel, "Display control capabilities");
-        addKeyValue(panel, "Mode backend", !qualcommDiagnostics.probed ? "Probe firmware capabilities first"
-                : qualcommDiagnostics.qualcommModeOverride ? "Qualcomm property override (replug to apply)"
-                : "Android transient preferred mode (if supported)");
-        addKeyValue(panel, "Probe", qualcommDiagnostics.statusLine());
-        if (qualcommDiagnostics.probed) {
-            addKeyValue(panel, "DRM", qualcommDiagnostics.drmLine());
-            for (DrmConnector connector : qualcommDiagnostics.drmConnectors) {
-                addKeyValue(panel, "DRM connector", connector.format());
-                if (connector.connectedExternal()) {
-                    for (DrmMode mode : connector.modes) {
-                        addKeyValue(panel, "DRM mode", mode.format(current));
-                    }
-                }
-            }
-        }
-        if (qualcommDiagnostics.available) {
-            addKeyValue(panel, "Library", emptyFallback(qualcommDiagnostics.library, "unknown"));
-            addKeyValue(panel, "External connected", qualcommDiagnostics.connectedLine());
-            addKeyValue(panel, "Active config", qualcommDiagnostics.activeConfigLine());
-            addKeyValue(panel, "Config count", qualcommDiagnostics.configCountLine());
-            addKeyValue(panel, "Symbols", qualcommDiagnostics.symbolLine());
-            if (!qualcommDiagnostics.missingSymbols.isEmpty()) {
-                addKeyValue(panel, "Missing symbols", joinLimited(qualcommDiagnostics.missingSymbols, 3));
-            }
-            if (!qualcommDiagnostics.extraDiagnostics.isEmpty()) {
-                addKeyValue(panel, "System",
-                        trimForDisplay(qualcommDiagnostics.extraDiagnostics.replace("\n", " | "), 700));
-            }
-            for (QualcommConfig config : qualcommDiagnostics.configs) {
-                addKeyValue(panel, "QTI config", config.format(current));
-            }
-        } else if (qualcommDiagnostics.probed && !qualcommDiagnostics.rawError().isEmpty()) {
-            addKeyValue(panel, "Unavailable", qualcommDiagnostics.rawError());
-        }
-
-        Button probeButton = primaryButton("Probe display capabilities");
-        probeButton.setOnClickListener(v -> beginQualcommProbe());
-        panel.addView(probeButton);
-    }
-
-    private void beginQualcommProbe() {
-        setBusy("Requesting root for display diagnostics...");
-        executor.execute(() -> {
+    private void addModeControls(LinearLayout panel, Display display) {
+        addSectionLabel(panel, "External display mode");
+        addKeyValue(panel, "Control", "Temporary memory properties · cleared by phone reboot");
+        Button load = primaryButton("Load monitor modes (root)");
+        load.setOnClickListener(v -> runAction("Loading monitor modes...", () -> {
+            root.requireSingleExternalDisplay(display.getDisplayId());
+            DisplayDiagnostics fresh = probe.readDrm();
+            postUi(() -> { diagnostics = fresh; selected = null; refreshDisplays("Monitor modes loaded"); });
+        }));
+        panel.addView(load);
+        if (diagnostics.probed) {
+            addKeyValue(panel, "DRM", diagnostics.drmLine());
             try {
-                root.ensureAvailable();
-                DisplayDiagnostics diagnostics = probe.readQualcomm();
-                postUi(() -> {
-                    qualcommDiagnostics = diagnostics;
-                    refreshDisplays("Display diagnostics updated");
+                DisplayController.Profile profile = DisplayController.Profile.detect(diagnostics);
+                addKeyValue(panel, "Firmware interface", profile.label);
+                addKeyValue(panel, "Apply", profile.activation());
+                DrmConnector connector = diagnostics.external();
+                DrmMode active = connector.activeMode;
+                addKeyValue(panel, "Kernel output", active == null ? "Unavailable" : modeLabel(active));
+                RadioGroup group = new RadioGroup(this);
+                Map<Integer, DrmMode> choices = new HashMap<>();
+                for (DrmMode mode : connector.modes) {
+                    if (!mode.selectable()) continue;
+                    RadioButton radio = new RadioButton(this);
+                    radio.setId(View.generateViewId());
+                    radio.setText(modeLabel(mode) + " · timing #" + mode.index);
+                    radio.setTextColor(color(R.color.text_primary));
+                    choices.put(radio.getId(), mode);
+                    group.addView(radio);
+                    if (mode.sameTiming(selected)) group.check(radio.getId());
+                }
+                group.setOnCheckedChangeListener((radios, checked) -> selected = choices.get(checked));
+                panel.addView(group);
+                Button configure = primaryButton("Configure selected mode");
+                configure.setOnClickListener(v -> {
+                    DrmMode mode = selected;
+                    if (mode == null) { showMessage("Select a mode", "Choose a monitor timing first."); return; }
+                    runAction("Configuring temporary mode...", () -> {
+                        android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+                        if (prefs.contains("originalProperties") && !profile.name().equals(prefs.getString("profile", ""))) {
+                            throw new IllegalStateException("Restore the saved configuration before changing firmware interfaces.");
+                        }
+                        DisplayController.Plan plan = controller.configure(display.getDisplayId(), mode);
+                        android.content.SharedPreferences.Editor editor = prefs.edit();
+                        if (!prefs.contains("originalProperties")) {
+                            org.json.JSONObject snapshot = new org.json.JSONObject();
+                            for (Map.Entry<String, String> entry : plan.previous.entrySet()) {
+                                snapshot.put(entry.getKey(), entry.getValue() == null ? org.json.JSONObject.NULL : entry.getValue());
+                            }
+                            editor.putString("originalProperties", snapshot.toString()).putString("profile", plan.profile.name());
+                        }
+                        if (!editor.putInt("width", mode.width).putInt("height", mode.height)
+                                .putFloat("refresh", mode.refresh).commit()) {
+                            controller.restore(plan.profile, plan.previous);
+                            throw new IllegalStateException("Could not save the restore snapshot; previous properties restored.");
+                        }
+                        postUi(() -> showMessage("Mode configured", "Active output has not changed or been verified yet.\n\n"
+                                + plan.profile.activation() + " Then tap Verify active output."));
+                    });
                 });
-            } catch (Exception e) {
-                DisplayDiagnostics diagnostics = DisplayDiagnostics.failed(e.getMessage());
-                postUi(() -> {
-                    qualcommDiagnostics = diagnostics;
-                    refreshDisplays("Display diagnostics failed");
-                    showError("Display diagnostics failed", e);
-                });
-            }
-        });
-    }
-
-    private void beginForceMode(Display display, Display.Mode mode) {
-        if (display.getDisplayId() == Display.DEFAULT_DISPLAY) {
-            showMessage("Unsupported target", "Only external displays are handled by this build.");
-            return;
-        }
-
-        setBusy("Requesting root...");
-        executor.execute(() -> {
-            try {
-                root.ensureAvailable();
-                root.requireSingleExternalDisplay(display.getDisplayId());
-                DisplayDiagnostics diagnostics = probe.readDrm();
-                if (diagnostics.qualcommModeOverride) {
-                    applyQualcommModeOverride(display, mode, diagnostics);
-                } else {
-                    Display.Mode previous = display.getMode();
-                    new AndroidDisplayController(root, probe::readDrm).apply(display.getDisplayId(),
-                            new AndroidDisplayController.Timing(mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate()),
-                            new AndroidDisplayController.Timing(previous.getPhysicalWidth(), previous.getPhysicalHeight(), previous.getRefreshRate()));
-                    postUi(() -> {
-                        qualcommDiagnostics = diagnostics;
-                        refreshDisplays("Kernel output verified: " + modeSpec(mode));
-                    });
+                panel.addView(configure);
+                if (profile.restartRequired) {
+                    Button restart = primaryButton("Restart display service");
+                    restart.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Restart display service?")
+                            .setMessage(profile.activation() + " The phone will not reboot.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Restart", (dialog, which) -> runAction("Restarting display service...", controller::restart)).show());
+                    panel.addView(restart);
                 }
-            } catch (Exception e) {
-                postUi(() -> showError("Mode override failed", e));
-            }
-        });
-    }
-
-    private boolean isMediaTekDevice() {
-        String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER : "";
-        return (soc + " " + Build.HARDWARE).toLowerCase(Locale.ROOT).contains("mediatek")
-                || Build.HARDWARE.toLowerCase(Locale.ROOT).startsWith("mt");
-    }
-
-    private void addMediaTekControls(LinearLayout panel, Display display) {
-        addSectionLabel(panel, "MediaTek external display");
-        addKeyValue(panel, "Backend", "Temporary memory properties · resets on phone reboot");
-        addKeyValue(panel, "Apply", "Requires restarting the display service. Android UI and apps may reload.");
-        addKeyValue(panel, "Probe", mediaTekDiagnostics.probed ? mediaTekDiagnostics.drmLine() : "Not probed");
-        Button loadModes = primaryButton("Load monitor modes (root)");
-        loadModes.setOnClickListener(v -> {
-            setBusy("Reading MediaTek DRM modes...");
-            executor.execute(() -> {
-                try {
-                    root.ensureAvailable();
-                    root.requireExternalDisplay(display.getDisplayId());
-                    DisplayDiagnostics diagnostics = probe.readDrm();
-                    postUi(() -> {
-                        mediaTekDiagnostics = diagnostics;
-                        selectedDrmModes.remove(display.getDisplayId());
-                        refreshDisplays("Monitor modes loaded");
-                    });
-                } catch (Exception e) {
-                    postUi(() -> showError("Monitor probe failed", e));
-                }
-            });
-        });
-        panel.addView(loadModes);
-        List<DrmMode> modes = new ArrayList<>();
-        for (DrmConnector connector : mediaTekDiagnostics.drmConnectors) {
-            if (connector.connectedExternal()) {
-                modes.addAll(connector.modes);
-                addKeyValue(panel, "Kernel output", connector.activeMode == null ? "Unavailable"
-                        : connector.activeMode.width + "x" + connector.activeMode.height + " @ "
-                        + connector.activeMode.refresh + " Hz · " + connector.activeMode.clock + " kHz");
-            }
+            } catch (IllegalStateException e) { addKeyValue(panel, "Unavailable", e.getMessage()); }
         }
-        RadioGroup group = new RadioGroup(this);
-        Map<Integer, DrmMode> choices = new HashMap<>();
-        for (DrmMode mode : modes) {
-            // Interlaced / doublescan modes need different period handling.
-            if (!mode.selectable()) continue;
-            RadioButton radio = new RadioButton(this);
-            radio.setId(View.generateViewId());
-            radio.setText(mode.width + "x" + mode.height + " @ " + mode.refresh
-                    + " Hz · timing #" + mode.index);
-            radio.setTextColor(color(R.color.text_primary));
-            choices.put(radio.getId(), mode);
-            group.addView(radio);
-            if (Integer.valueOf(mode.index).equals(selectedDrmModes.get(display.getDisplayId()))) {
-                group.check(radio.getId());
+        Button verify = compactButton("Verify active output");
+        verify.setOnClickListener(v -> runAction("Checking kernel output...", () -> {
+            android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+            if (!prefs.contains("width")) throw new IllegalStateException("No configured mode to verify.");
+            DisplayDiagnostics fresh = probe.readDrm();
+            if (!DisplayController.matchesOutput(fresh, prefs.getInt("width", 0), prefs.getInt("height", 0), prefs.getFloat("refresh", 0))) {
+                throw new IllegalStateException("Kernel output does not match the requested timing. Apply the configuration and retry.");
             }
-        }
-        group.setOnCheckedChangeListener((radios, checkedId) -> {
-            DrmMode selected = choices.get(checkedId);
-            if (selected != null) selectedDrmModes.put(display.getDisplayId(), selected.index);
-        });
-        panel.addView(group);
-        Button configure = primaryButton("Configure selected monitor mode");
-        configure.setEnabled(!choices.isEmpty());
-        configure.setOnClickListener(v -> {
-            DrmMode mode = choices.get(group.getCheckedRadioButtonId());
-            if (mode == null) {
-                showMessage("Select a mode", "Choose a monitor timing first.");
-                return;
+            postUi(() -> { diagnostics = fresh; refreshDisplays("Kernel output verified"); showMessage("Output verified", modeLabel(fresh.external().activeMode)); });
+        }));
+        panel.addView(verify);
+        Button restore = compactButton("Restore original mode");
+        restore.setOnClickListener(v -> runAction("Restoring original properties...", () -> {
+            android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+            if (!prefs.contains("originalProperties")) throw new IllegalStateException("No saved mode configuration to restore.");
+            org.json.JSONObject snapshot = new org.json.JSONObject(prefs.getString("originalProperties", "{}"));
+            Map<String, String> values = new HashMap<>();
+            java.util.Iterator<String> keys = snapshot.keys();
+            while (keys.hasNext()) { String key = keys.next(); values.put(key, snapshot.isNull(key) ? null : snapshot.getString(key)); }
+            DisplayController.Profile profile = DisplayController.Profile.valueOf(prefs.getString("profile", ""));
+            controller.restore(profile, values);
+            if (!prefs.edit().remove("originalProperties").remove("profile").remove("width").remove("height").remove("refresh").commit()) {
+                throw new IllegalStateException("Properties restored, but saved restore state could not be cleared.");
             }
-            setBusy("Configuring temporary MediaTek mode...");
-            executor.execute(() -> {
-                try {
-                    root.ensureAvailable();
-                    String value = mediaTek.configure(display.getDisplayId(), mode);
-                    postUi(() -> {
-                        refreshDisplays("Configured " + value + " · restart display service to apply");
-                        showMessage("Temporary mode configured", "The active mode has not changed yet.\n\n"
-                                + "Tap Restart display service to apply. Android UI and apps may reload. "
-                                + "After unlocking, reopen this app and check Current mode.");
-                    });
-                } catch (Exception e) {
-                    postUi(() -> showError("MediaTek configuration failed", e));
-                }
-            });
-        });
-        panel.addView(configure);
-        Button restore = compactButton("Restore automatic monitor mode");
-        restore.setOnClickListener(v -> executor.execute(() -> {
-            try {
-                root.ensureAvailable();
-                mediaTek.restore();
-                postUi(() -> refreshDisplays("Original boot preference restored in memory · restart display service"));
-            } catch (Exception e) {
-                postUi(() -> showError("Restore failed", e));
-            }
+            postUi(() -> showMessage("Original properties restored", profile.activation()));
         }));
         panel.addView(restore);
-        Button restart = primaryButton("Restart display service");
-        restart.setOnClickListener(v -> new AlertDialog.Builder(this)
-                .setTitle("Restart display service?")
-                .setMessage("Android UI and running apps may reload. Unlock your phone and reopen this app "
-                        + "to verify Current mode. No phone reboot or system file changes are required.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Restart", (dialog, which) -> executor.execute(() -> {
-                    try {
-                        root.ensureAvailable();
-                        mediaTek.restart();
-                    } catch (Exception e) {
-                        postUi(() -> showError("Restart failed", e));
-                    }
-                })).show());
-        panel.addView(restart);
     }
 
-    private void applyQualcommModeOverride(Display display, Display.Mode mode, DisplayDiagnostics diagnostics) throws Exception {
-        QualcommDisplayController.Plan plan = qualcomm.configure(mode, diagnostics);
-        String propertyValue = plan.propertyValue;
-        if (!getPreferences(MODE_PRIVATE).contains("previousOverride")) {
-            getPreferences(MODE_PRIVATE).edit().putString("previousOverride", plan.previousValue).apply();
-        }
-        getPreferences(MODE_PRIVATE).edit().putInt("pendingWidth", mode.getPhysicalWidth())
-                .putInt("pendingHeight", mode.getPhysicalHeight()).putFloat("pendingRefresh", mode.getRefreshRate()).apply();
-
-        postUi(() -> {
-            qualcommDiagnostics = diagnostics;
-            refreshDisplays("Configured " + modeSpec(mode));
-            showMessage("Mode override configured",
-                    "Set " + QualcommDisplayController.MODE_OVERRIDE_PROP + "=" + propertyValue
-                            + " for display " + display.getDisplayId() + ".\n\n"
-                            + plan.diagnosticsSummary + "\n\n"
-                            + "Property configured; active output has not been verified. Replug Type-C, then tap Verify active output.");
+    private String modeLabel(DrmMode mode) { return mode.width + "x" + mode.height + " @ " + mode.refresh + " Hz"; }
+    private interface Action { void run() throws Exception; }
+    private void runAction(String message, Action action) {
+        setBusy(message);
+        executor.execute(() -> {
+            try { root.ensureAvailable(); action.run(); }
+            catch (Exception e) { postUi(() -> showError("Display operation failed", e)); }
         });
-    }
-
-    private List<Display.Mode> sortedModes(Display.Mode[] modes) {
-        List<Display.Mode> out = new ArrayList<>();
-        Collections.addAll(out, modes);
-        out.sort(Comparator
-                .comparingInt(Display.Mode::getPhysicalWidth).reversed()
-                .thenComparing(Comparator.comparingInt(Display.Mode::getPhysicalHeight).reversed())
-                .thenComparing(Comparator.comparingDouble(Display.Mode::getRefreshRate).reversed())
-                .thenComparingInt(Display.Mode::getModeId));
-        return out;
-    }
-
-    private boolean containsMode(Display.Mode[] modes, Display.Mode target) {
-        for (Display.Mode mode : modes) {
-            if (sameModeId(mode, target)) return true;
-        }
-        return false;
-    }
-
-    private boolean sameModeId(Display.Mode a, Display.Mode b) {
-        return a != null && b != null && a.getModeId() == b.getModeId();
     }
 
     private String formatMode(Display.Mode mode) {
         return "#" + mode.getModeId()
                 + "  " + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight()
                 + " @ " + formatRefresh(mode.getRefreshRate()) + " Hz";
-    }
-
-    private String modeSpec(Display.Mode mode) {
-        return mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight()
-                + "@" + Math.round(mode.getRefreshRate());
     }
 
     private String formatRefresh(float refresh) {
@@ -580,34 +332,6 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
 
     private String formatFloat(float value) {
         return String.format(Locale.US, "%.2f", value);
-    }
-
-    private String emptyFallback(String value, String fallback) {
-        if (value == null || value.trim().isEmpty()) {
-            return fallback;
-        }
-        return value;
-    }
-
-    private String joinLimited(List<String> values, int maxCount) {
-        if (values.isEmpty()) return "";
-        StringBuilder out = new StringBuilder();
-        int count = Math.min(values.size(), maxCount);
-        for (int i = 0; i < count; i++) {
-            if (i > 0) out.append("; ");
-            out.append(values.get(i));
-        }
-        if (values.size() > count) {
-            out.append("; +").append(values.size() - count).append(" more");
-        }
-        return trimForDisplay(out.toString(), 600);
-    }
-
-    private String trimForDisplay(String value, int maxChars) {
-        if (value == null) return "";
-        String clean = value.trim();
-        if (clean.length() <= maxChars) return clean;
-        return clean.substring(0, Math.max(0, maxChars - 16)) + " ... truncated";
     }
 
     private String stateName(int state) {
