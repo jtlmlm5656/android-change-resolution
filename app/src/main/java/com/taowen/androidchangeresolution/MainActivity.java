@@ -112,7 +112,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView title = text("Change Resolution", 22, color(R.color.text_primary), true);
+        TextView title = text(getString(R.string.app_name), 22, color(R.color.text_primary), true);
         header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 

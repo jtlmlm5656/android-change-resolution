@@ -35,3 +35,4 @@ google-services.json
 
 # Local device logs, vendor binaries, and reverse-engineering scratch files
 /diagnostics/
+/out/

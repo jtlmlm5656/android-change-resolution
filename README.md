@@ -1,5 +1,7 @@
 # Android Change Resolution
 
+**Change Resolution / 分辨率切换** · [Download the latest release](https://github.com/taowen/android-change-resolution/releases/latest)
+
 Root-only external-display mode control with one shared workflow for Qualcomm and MediaTek firmware. Public Android display diagnostics remain available without root.
 
 ## Workflow
@@ -50,6 +52,23 @@ gradle :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
 The build selects the installed NDK's Windows, Linux, or macOS compiler. Android's generated-source API connects native assets to packaging and Lint. `app/src/main/cpp/display_probe.cpp` is packaged as `assets/native/arm64-v8a/display-probe`; it performs read-only DRM and capability diagnostics.
+
+### Signed release
+
+Build and check the release variant, then sign the exact APK using an external keystore and local signing environment file:
+
+```powershell
+gradle :app:assembleRelease :app:testDebugUnitTest :app:lintRelease
+./tools/sign-release.ps1 `
+  -Apk app/build/outputs/apk/release/app-release-unsigned.apk `
+  -KeyStore C:/games/arlinux/android/keystores/arlinux-release.jks `
+  -SigningEnv C:/games/arlinux/.secrets/android-release-signing.env `
+  -Output out/ChangeResolution-1.0.0.apk
+```
+
+The signing helper accepts `ARLINUX_RELEASE_*` or `ARCTRL_RELEASE_*` key alias, store password, and key password variables from the external file. Passwords are passed through environment references, never command-line values. It verifies the certificate against the requested keystore, checks v1/v2/v3 signatures and APK alignment, and writes a `.sha256` checksum. Keys and credentials are never copied into the repository.
+
+Official releases use the ARLinux signing certificate. An earlier debug-signed APK cannot be upgraded in place to the official signature: uninstall that test build first. Future official releases can update the installed official APK.
 
 ## Code layout
 
