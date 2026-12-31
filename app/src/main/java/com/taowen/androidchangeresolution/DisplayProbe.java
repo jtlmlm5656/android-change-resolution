@@ -23,7 +23,7 @@ final class DisplayProbe {
         String output = root.require("chmod 700 " + quote(path) + " && " + quote(path) + " drm");
         DisplayDiagnostics diagnostics = DisplayDiagnostics.fromJson(extractJsonObject(output));
         if (!diagnostics.drmAvailable) {
-            throw new IllegalStateException("DRM probe failed: " + diagnostics.drmLine());
+            throw new IllegalStateException("DRM 探测失败 " + diagnostics.drmLine());
         }
         return diagnostics;
     }
@@ -37,12 +37,12 @@ final class DisplayProbe {
             }
         }
         if (!arm64) {
-            throw new IllegalStateException("This build only includes an arm64-v8a display probe.");
+            throw new IllegalStateException("仅支持 arm64-v8a。");
         }
 
         File dir = new File(context.getCodeCacheDir(), "native");
         if (!dir.exists() && !dir.mkdirs()) {
-            throw new IllegalStateException("Failed to create " + dir);
+            throw new IllegalStateException("无法创建 " + dir);
         }
         File out = new File(dir, PROBE_FILE_NAME);
         try (InputStream in = context.getAssets().open(PROBE_ASSET);
@@ -54,7 +54,7 @@ final class DisplayProbe {
             }
         }
         if (!out.setExecutable(true, true)) {
-            throw new IllegalStateException("Failed to mark display-probe executable");
+            throw new IllegalStateException("无法设置探测程序的执行权限");
         }
         out.setReadable(true, true);
         return out.getAbsolutePath();

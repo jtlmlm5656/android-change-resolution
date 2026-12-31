@@ -46,10 +46,10 @@ final class DisplayDiagnostics {
         DrmConnector result = null;
         for (DrmConnector connector : drmConnectors) {
             if (!connector.connectedExternal()) continue;
-            if (result != null) throw new IllegalStateException("Exactly one physical external connector is required.");
+            if (result != null) throw new IllegalStateException("请只连接一个物理外屏。");
             result = connector;
         }
-        if (result == null) throw new IllegalStateException("No physical external connector is connected.");
+        if (result == null) throw new IllegalStateException("未连接物理外屏。");
         return result;
     }
 
@@ -149,7 +149,7 @@ final class DisplayDiagnostics {
         }
 
         String mediaTekConfig() {
-            if (!selectable()) throw new IllegalArgumentException("Unsupported monitor timing.");
+            if (!selectable()) throw new IllegalArgumentException("不支持该显示时序。");
             return index + "_" + width + "x" + height + "@" + Math.round(1000000000d / refresh);
         }
 

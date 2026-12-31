@@ -35,13 +35,13 @@ final class DisplayController {
 
         static Profile detect(DisplayDiagnostics diagnostics) {
             if (diagnostics.qualcommModeOverride == diagnostics.mediatekModeOverride) {
-                throw new IllegalStateException("No unambiguous supported firmware property interface was detected.");
+                throw new IllegalStateException("无法确定固件支持的属性接口。");
             }
             return diagnostics.qualcommModeOverride ? QUALCOMM : MEDIATEK;
         }
 
         Map<String, String> values(DrmMode mode) {
-            if (!mode.selectable()) throw new IllegalArgumentException("Unsupported monitor timing.");
+            if (!mode.selectable()) throw new IllegalArgumentException("不支持该显示时序。");
             Map<String, String> values = new LinkedHashMap<>();
             if (this == QUALCOMM) {
                 values.put(modeProperty, mode.width + ":" + mode.height + ":"
@@ -58,8 +58,8 @@ final class DisplayController {
         }
 
         String activation() {
-            return restartRequired ? "Restart display service, unlock, and reopen the app. Android UI and apps may reload."
-                    : "Replug the external display.";
+            return restartRequired ? "请重启显示服务，解锁后重新打开应用。系统界面和应用可能重新加载。"
+                    : "请重新插拔外屏。";
         }
     }
 
@@ -69,11 +69,11 @@ final class DisplayController {
         Profile profile = Profile.detect(fresh);
         boolean found = false;
         for (DrmMode candidate : fresh.external().modes) if (candidate.sameTiming(selected)) found = true;
-        if (!found) throw new IllegalStateException("Monitor timings changed. Load modes again.");
+        if (!found) throw new IllegalStateException("时序已变更，请重新读取模式。");
         if (profile.restartRequired) {
             String dump = root.require("dumpsys SurfaceFlinger");
             if (!dump.contains("Display(1), active_config") || dump.contains("Display(2), active_config")) {
-                throw new IllegalStateException("Unsupported composer display topology.");
+                throw new IllegalStateException("不支持当前屏幕组合。");
             }
         }
         Map<String, String> previous = new MemoryProperties(root).update(profile.values(selected));
@@ -83,7 +83,7 @@ final class DisplayController {
     void restore(Profile profile, Map<String, String> previous) throws Exception {
         // Only allow the keys belonging to this firmware profile, including absent values.
         if (!previous.keySet().equals(profile.keys())) {
-            throw new IllegalArgumentException("Invalid saved property snapshot.");
+            throw new IllegalArgumentException("属性快照无效。");
         }
         new MemoryProperties(root).update(previous);
     }
@@ -91,7 +91,7 @@ final class DisplayController {
     void restart() throws Exception {
         if (Profile.detect(probe.read()) != Profile.MEDIATEK
                 || !"running".equals(root.require("getprop init.svc.vendor.hwcomposer"))) {
-            throw new IllegalStateException("No supported display-service restart is available.");
+            throw new IllegalStateException("不支持重启显示服务。");
         }
         root.require("setprop ctl.restart vendor.hwcomposer");
     }

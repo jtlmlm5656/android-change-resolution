@@ -12,8 +12,8 @@ final class MemoryProperties {
         this.root = root;
         String path = root.require("command -v resetprop || true");
         if (!path.matches("/[A-Za-z0-9_./-]+")) {
-            throw new IllegalStateException("Temporary mode control requires resetprop (KernelSU / Magisk). "
-                    + "No persistent-property fallback is used.");
+            throw new IllegalStateException("临时模式需要 resetprop（KernelSU / Magisk）。"
+                    + "不会写入持久属性。");
         }
         resetprop = RootShell.quote(path);
     }
@@ -27,7 +27,7 @@ final class MemoryProperties {
         if (result.exitCode == 0) return result.output.trim();
         if (result.exitCode == 1 && (result.output.trim().isEmpty()
                 || result.output.trim().equals("resetprop: " + property + " not found"))) return null;
-        throw new IllegalStateException("Cannot read property " + property + ": " + result.output.trim());
+        throw new IllegalStateException("无法读取属性 " + property + ": " + result.output.trim());
     }
 
     void write(String property, String value) throws Exception {
@@ -38,7 +38,7 @@ final class MemoryProperties {
                 : " -n " + name + " " + RootShell.quote(value)));
         String actual = read(property);
         if (value == null ? actual != null : !value.equals(actual)) {
-            throw new IllegalStateException("Temporary property verification failed: " + property);
+            throw new IllegalStateException("临时属性校验失败 " + property);
         }
     }
 
@@ -54,7 +54,7 @@ final class MemoryProperties {
                 catch (Exception rollback) { failure.addSuppressed(rollback); }
             }
             if (failure.getSuppressed().length != 0) {
-                throw new IllegalStateException("Property update and rollback failed. Restore before applying the mode.", failure);
+                throw new IllegalStateException("更新和回退均失败，请先还原配置。", failure);
             }
             throw failure;
         }

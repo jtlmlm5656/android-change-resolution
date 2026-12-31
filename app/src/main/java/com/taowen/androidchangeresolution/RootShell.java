@@ -31,17 +31,19 @@ final class RootShell {
         // Android shell commands can report an error with a successful exit code.
         // Match error lines, not diagnostics such as "Result Error No: 0".
         if (result.exitCode != 0 || output.matches("(?is)^(error\\b|exception\\b|unknown command\\b).*")) {
-            throw new IllegalStateException("Display command failed (exit=" + result.exitCode + "): " + output);
+            throw new IllegalStateException("显示命令失败（退出码=" + result.exitCode + "): " + output);
         }
         return output;
     }
 
     void ensureAvailable() throws Exception {
-        Result result = run("id");
+        Result result;
+        try { result = run("id"); }
+        catch (java.io.IOException e) { throw new IllegalStateException("无法启动 su，请在 Root 管理器中为有线投屏助手授权。", e); }
         if (result.exitCode != 0 || !result.output.contains("uid=0")) {
-            throw new IllegalStateException("Root was not granted to this app.\n\n"
-                    + "Open your root manager (Magisk / KernelSU / APatch) and allow "
-                    + "superuser access for Change Resolution.\n\n" + result.output.trim());
+            throw new IllegalStateException("应用未获得 Root 权限。\n\n"
+                    + "请打开 Magisk、KernelSU 或 APatch，"
+                    + "为有线投屏助手授权。\n\n" + result.output.trim());
         }
     }
 
@@ -51,7 +53,7 @@ final class RootShell {
                 if (line.trim().startsWith("Display id " + id + ":") && line.contains("type EXTERNAL")) return;
             }
         }
-        throw new IllegalStateException("The selected display is not a connected physical external display.");
+        throw new IllegalStateException("所选屏幕并非已连接的物理外屏。");
     }
 
     void requireSingleExternalDisplay(int id) throws Exception {
@@ -60,7 +62,7 @@ final class RootShell {
         for (String line : require("cmd display get-displays").split("\n")) {
             if (line.trim().startsWith("Display id ") && line.contains("type EXTERNAL")) count++;
         }
-        if (count != 1) throw new IllegalStateException("Mode control requires exactly one physical external display.");
+        if (count != 1) throw new IllegalStateException("请只连接一个物理外屏。");
     }
 
     static String quote(String value) {
@@ -92,7 +94,7 @@ final class RootShell {
             reader.join(1000);
             synchronized (output) {
                 return new Result(finished ? process.exitValue() : 124,
-                        output.toString(StandardCharsets.UTF_8.name()) + (finished ? "" : "\nTimed out"));
+                        output.toString(StandardCharsets.UTF_8.name()) + (finished ? "" : "\n操作超时"));
             }
         } finally {
             process.destroyForcibly();

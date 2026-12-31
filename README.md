@@ -1,3 +1,19 @@
+# 有线投屏助手 1.1.0
+
+基于 [taowen/android-change-resolution](https://github.com/taowen/android-change-resolution) 的中文版。包名为 `com.jtlmlm5656.androidchangeresolution`，可与上游版共存。下方原版下载链接指向上游，不含绘制同步功能。
+
+## Redmi K Pad 2（yili）
+
+1. 在 Root 管理器中为有线投屏助手单独授权，关闭其他绘制镜像模块。
+2. 连接一台横向 DP 显示器，使用系统镜像模式。需要改变输出时，先在外屏卡片读取并设置模式，按提示应用，再验证实际输出。
+3. 点击「同步第三方绘制窗口」并确认。悬浮窗、通知等私人信息也可能投出。结束时点击「停止同步绘制窗口」。断开外屏、切换扩展模式或应用进程结束后需重新开启。
+
+绘制功能默认关闭，使用 [Redmi-KPad2-DP 的 kpad_draw 和 draw.sh](https://github.com/jtlmlm5656/Redmi-KPad2-DP/tree/6d90838e65a24abcaee63a4e5a18cd0bffb3b02a/suite)。worker.sh 校验内置二进制的 SHA-256，按当前图层栈与屏幕尺寸启动镜像。仅 OS4.0.4.0.XAKCNXM 使用原项目的额外刷新调用。绘制同步本身不会解锁新时序。
+
+实测 OS4.0.6.0.XAKCNXM、KernelSU、Mi Monitor，系统报告 1920 × 1080、120 Hz 时可同步第三方窗口。未验证 2560 × 1440 高刷与绘制同步同时工作。
+
+## 上游说明
+
 # Android Change Resolution
 
 **Change Resolution / 分辨率切换** · [Download the latest release](https://github.com/taowen/android-change-resolution/releases/latest)

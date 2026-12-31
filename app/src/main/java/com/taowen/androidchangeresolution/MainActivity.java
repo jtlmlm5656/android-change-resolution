@@ -55,18 +55,20 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         controller = new DisplayController(root, probe::readDrm);
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         setContentView(createContentView());
-        refreshDisplays("Ready");
+        refreshDisplays("就绪");
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        if (mirrorButton != null) mirrorTick.run();
         displayManager.registerDisplayListener(this, mainHandler);
     }
 
     @Override
     protected void onStop() {
         displayManager.unregisterDisplayListener(this);
+        mainHandler.removeCallbacks(mirrorTick);
         super.onStop();
     }
 
@@ -78,20 +80,30 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
 
     @Override
     public void onDisplayAdded(int displayId) {
-        refreshDisplays("Display added: " + displayId);
+        refreshDisplays("已连接屏幕 " + displayId);
     }
 
     @Override
     public void onDisplayRemoved(int displayId) {
         selected = null;
         diagnostics = DisplayDiagnostics.notProbed();
-        refreshDisplays("Display removed: " + displayId);
+        refreshDisplays("已断开屏幕 " + displayId);
     }
 
     @Override
     public void onDisplayChanged(int displayId) {
-        refreshDisplays("Display changed: " + displayId);
+        refreshDisplays("屏幕已变化 " + displayId);
     }
+
+    private Button mirrorButton;
+    private TextView mirrorStatus;
+    private final Runnable mirrorTick = new Runnable() {
+        @Override public void run() {
+            mirrorButton.setText(Mirror.running() ? "停止同步绘制窗口" : "同步第三方绘制窗口");
+            mirrorStatus.setText(Mirror.status);
+            mainHandler.postDelayed(this, 500);
+        }
+    };
 
     private View createContentView() {
         ScrollView scrollView = new ScrollView(this);
@@ -116,13 +128,33 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         header.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button refreshButton = compactButton("Refresh");
-        refreshButton.setOnClickListener(v -> refreshDisplays("Refreshed"));
+        Button refreshButton = compactButton("刷新");
+        refreshButton.setOnClickListener(v -> refreshDisplays("已刷新"));
         header.addView(refreshButton);
 
         statusView = text("", 13, color(R.color.text_secondary), false);
         statusView.setPadding(0, dp(8), 0, dp(12));
         root.addView(statusView);
+        if ("yili".equals(android.os.Build.DEVICE)) {
+            mirrorButton = primaryButton("同步第三方绘制窗口");
+            mirrorStatus = text("", 14, color(R.color.text_secondary), false);
+            root.addView(mirrorButton);
+            root.addView(mirrorStatus);
+            mirrorButton.setOnClickListener(v -> {
+                if (Mirror.running()) {
+                    Mirror.stop();
+                    return;
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("同步第三方绘制窗口？")
+                        .setMessage("仅用于单个横向外屏的系统镜像。通知、悬浮窗等私人内容也可能投出。请先关闭其他绘制模块。断开外屏或应用进程结束后停止。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("开启", (dialog, which) -> runAction("正在申请 Root…", () -> {
+                            Mirror.start(getApplicationContext());
+                            postUi(() -> refreshDisplays("已启动同步检查"));
+                        })).show();
+            });
+        }
 
         displayContainer = new LinearLayout(this);
         displayContainer.setOrientation(LinearLayout.VERTICAL);
@@ -135,7 +167,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
 
     private void refreshDisplays(String status) {
         Display[] displays = displayManager.getDisplays();
-        statusView.setText(status + " · displays=" + displays.length);
+        statusView.setText(status + " · 屏幕数量 " + displays.length);
         displayContainer.removeAllViews();
 
         for (Display display : displays) {
@@ -166,28 +198,28 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         titleRow.addView(name, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView type = pill(external ? "External" : "Default");
+        TextView type = pill(external ? "外屏" : "内屏");
         titleRow.addView(type);
 
-        addKeyValue(panel, "Display ID", String.valueOf(display.getDisplayId()));
-        addOptionalDisplayValue(panel, "Unique ID", display, "getUniqueId");
-        addOptionalDisplayValue(panel, "Address", display, "getAddress");
-        addKeyValue(panel, "State", stateName(display.getState()));
-        addKeyValue(panel, "Rotation", rotationName(display.getRotation()));
-        addKeyValue(panel, "Flags", flagsName(display.getFlags()));
-        addOptionalDisplayValue(panel, "Owner package", display, "getOwnerPackageName");
-        addOptionalDisplayValue(panel, "Owner uid", display, "getOwnerUid");
-        addKeyValue(panel, "Valid", String.valueOf(display.isValid()));
+        addKeyValue(panel, "屏幕编号", String.valueOf(display.getDisplayId()));
+        addOptionalDisplayValue(panel, "唯一标识", display, "getUniqueId");
+        addOptionalDisplayValue(panel, "地址", display, "getAddress");
+        addKeyValue(panel, "状态", stateName(display.getState()));
+        addKeyValue(panel, "旋转", rotationName(display.getRotation()));
+        addKeyValue(panel, "标志", flagsName(display.getFlags()));
+        addOptionalDisplayValue(panel, "所属应用", display, "getOwnerPackageName");
+        addOptionalDisplayValue(panel, "应用 UID", display, "getOwnerUid");
+        addKeyValue(panel, "有效", String.valueOf(display.isValid()));
 
         DisplayMetrics metrics = new DisplayMetrics();
         display.getRealMetrics(metrics);
         if (external) {
-            addKeyValue(panel, "Metrics",
+            addKeyValue(panel, "尺寸",
                     metrics.widthPixels + "x" + metrics.heightPixels +
                             " px, densityDpi=" + metrics.densityDpi +
                             ", density=" + formatFloat(metrics.density));
         } else {
-            addKeyValue(panel, "Density",
+            addKeyValue(panel, "密度",
                     "densityDpi=" + metrics.densityDpi +
                             ", density=" + formatFloat(metrics.density));
         }
@@ -199,39 +231,39 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         }
 
         Display.Mode current = display.getMode();
-        addSectionLabel(panel, "Current mode");
-        addKeyValue(panel, "Mode", formatMode(current));
+        addSectionLabel(panel, "当前模式");
+        addKeyValue(panel, "模式", formatMode(current));
 
         addModeControls(panel, display);
         return panel;
     }
 
     private void addModeControls(LinearLayout panel, Display display) {
-        addSectionLabel(panel, "External display mode");
-        addKeyValue(panel, "Control", "Temporary memory properties · cleared by phone reboot");
-        Button load = primaryButton("Load monitor modes (root)");
-        load.setOnClickListener(v -> runAction("Loading monitor modes...", () -> {
+        addSectionLabel(panel, "外屏模式");
+        addKeyValue(panel, "控制方式", "临时修改内存属性，重启设备后失效");
+        Button load = primaryButton("读取显示器模式（Root）");
+        load.setOnClickListener(v -> runAction("正在读取显示器模式…", () -> {
             root.requireSingleExternalDisplay(display.getDisplayId());
             DisplayDiagnostics fresh = probe.readDrm();
-            postUi(() -> { diagnostics = fresh; selected = null; refreshDisplays("Monitor modes loaded"); });
+            postUi(() -> { diagnostics = fresh; selected = null; refreshDisplays("已读取显示器模式"); });
         }));
         panel.addView(load);
         if (diagnostics.probed) {
             addKeyValue(panel, "DRM", diagnostics.drmLine());
             try {
                 DisplayController.Profile profile = DisplayController.Profile.detect(diagnostics);
-                addKeyValue(panel, "Firmware interface", profile.label);
-                addKeyValue(panel, "Apply", profile.activation());
+                addKeyValue(panel, "固件接口", profile.label);
+                addKeyValue(panel, "应用", profile.activation());
                 DrmConnector connector = diagnostics.external();
                 DrmMode active = connector.activeMode;
-                addKeyValue(panel, "Kernel output", active == null ? "Unavailable" : modeLabel(active));
+                addKeyValue(panel, "内核输出", active == null ? "不可用" : modeLabel(active));
                 RadioGroup group = new RadioGroup(this);
                 Map<Integer, DrmMode> choices = new HashMap<>();
                 for (DrmMode mode : connector.modes) {
                     if (!mode.selectable()) continue;
                     RadioButton radio = new RadioButton(this);
                     radio.setId(View.generateViewId());
-                    radio.setText(modeLabel(mode) + " · timing #" + mode.index);
+                    radio.setText(modeLabel(mode) + " · 时序 #" + mode.index);
                     radio.setTextColor(color(R.color.text_primary));
                     choices.put(radio.getId(), mode);
                     group.addView(radio);
@@ -239,14 +271,14 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
                 }
                 group.setOnCheckedChangeListener((radios, checked) -> selected = choices.get(checked));
                 panel.addView(group);
-                Button configure = primaryButton("Configure selected mode");
+                Button configure = primaryButton("设置所选模式");
                 configure.setOnClickListener(v -> {
                     DrmMode mode = selected;
-                    if (mode == null) { showMessage("Select a mode", "Choose a monitor timing first."); return; }
-                    runAction("Configuring temporary mode...", () -> {
+                    if (mode == null) { showMessage("选择模式", "请先选择显示器时序。"); return; }
+                    runAction("正在配置临时模式…", () -> {
                         android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
                         if (prefs.contains("originalProperties") && !profile.name().equals(prefs.getString("profile", ""))) {
-                            throw new IllegalStateException("Restore the saved configuration before changing firmware interfaces.");
+                            throw new IllegalStateException("请先恢复原配置再更换固件接口。");
                         }
                         DisplayController.Plan plan = controller.configure(display.getDisplayId(), mode);
                         android.content.SharedPreferences.Editor editor = prefs.edit();
@@ -260,38 +292,38 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
                         if (!editor.putInt("width", mode.width).putInt("height", mode.height)
                                 .putFloat("refresh", mode.refresh).commit()) {
                             controller.restore(plan.profile, plan.previous);
-                            throw new IllegalStateException("Could not save the restore snapshot; previous properties restored.");
+                            throw new IllegalStateException("保存快照失败，已还原属性。");
                         }
-                        postUi(() -> showMessage("Mode configured", "Active output has not changed or been verified yet.\n\n"
-                                + plan.profile.activation() + " Then tap Verify active output."));
+                        postUi(() -> showMessage("模式已配置", "尚未确认实际输出是否变更。\n\n"
+                                + plan.profile.activation() + " 然后点击“验证实际输出”。"));
                     });
                 });
                 panel.addView(configure);
                 if (profile.restartRequired) {
-                    Button restart = primaryButton("Restart display service");
-                    restart.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Restart display service?")
-                            .setMessage(profile.activation() + " The phone will not reboot.")
-                            .setNegativeButton("Cancel", null)
-                            .setPositiveButton("Restart", (dialog, which) -> runAction("Restarting display service...", controller::restart)).show());
+                    Button restart = primaryButton("重启显示服务");
+                    restart.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("重启显示服务？")
+                            .setMessage(profile.activation() + " 设备不会重启。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("重启", (dialog, which) -> runAction("正在重启显示服务…", controller::restart)).show());
                     panel.addView(restart);
                 }
-            } catch (IllegalStateException e) { addKeyValue(panel, "Unavailable", e.getMessage()); }
+            } catch (IllegalStateException e) { addKeyValue(panel, "不可用", e.getMessage()); }
         }
-        Button verify = compactButton("Verify active output");
-        verify.setOnClickListener(v -> runAction("Checking kernel output...", () -> {
+        Button verify = compactButton("验证实际输出");
+        verify.setOnClickListener(v -> runAction("正在检查内核输出…", () -> {
             android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-            if (!prefs.contains("width")) throw new IllegalStateException("No configured mode to verify.");
+            if (!prefs.contains("width")) throw new IllegalStateException("尚未配置模式。");
             DisplayDiagnostics fresh = probe.readDrm();
             if (!DisplayController.matchesOutput(fresh, prefs.getInt("width", 0), prefs.getInt("height", 0), prefs.getFloat("refresh", 0))) {
-                throw new IllegalStateException("Kernel output does not match the requested timing. Apply the configuration and retry.");
+                throw new IllegalStateException("内核输出与所选时序不符，请应用配置后重试。");
             }
-            postUi(() -> { diagnostics = fresh; refreshDisplays("Kernel output verified"); showMessage("Output verified", modeLabel(fresh.external().activeMode)); });
+            postUi(() -> { diagnostics = fresh; refreshDisplays("内核输出已验证"); showMessage("输出已验证", modeLabel(fresh.external().activeMode)); });
         }));
         panel.addView(verify);
-        Button restore = compactButton("Restore original mode");
-        restore.setOnClickListener(v -> runAction("Restoring original properties...", () -> {
+        Button restore = compactButton("还原初始模式");
+        restore.setOnClickListener(v -> runAction("正在还原属性…", () -> {
             android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-            if (!prefs.contains("originalProperties")) throw new IllegalStateException("No saved mode configuration to restore.");
+            if (!prefs.contains("originalProperties")) throw new IllegalStateException("没有可还原的配置。");
             org.json.JSONObject snapshot = new org.json.JSONObject(prefs.getString("originalProperties", "{}"));
             Map<String, String> values = new HashMap<>();
             java.util.Iterator<String> keys = snapshot.keys();
@@ -299,9 +331,9 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             DisplayController.Profile profile = DisplayController.Profile.valueOf(prefs.getString("profile", ""));
             controller.restore(profile, values);
             if (!prefs.edit().remove("originalProperties").remove("profile").remove("width").remove("height").remove("refresh").commit()) {
-                throw new IllegalStateException("Properties restored, but saved restore state could not be cleared.");
+                throw new IllegalStateException("已还原属性，但无法清除快照。");
             }
-            postUi(() -> showMessage("Original properties restored", profile.activation()));
+            postUi(() -> showMessage("已还原属性", profile.activation()));
         }));
         panel.addView(restore);
     }
@@ -312,7 +344,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         setBusy(message);
         executor.execute(() -> {
             try { root.ensureAvailable(); action.run(); }
-            catch (Exception e) { postUi(() -> showError("Display operation failed", e)); }
+            catch (Exception e) { postUi(() -> showError("屏幕操作失败", e)); }
         });
     }
 
@@ -469,7 +501,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(message)
-                .setPositiveButton("OK", null)
+                .setPositiveButton("确定", null)
                 .show();
     }
 
