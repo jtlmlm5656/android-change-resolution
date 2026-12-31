@@ -1,4 +1,4 @@
-# 有线投屏助手 1.2.1
+# 有线投屏助手 1.3.0
 
 **原作者 [Tao Wen（@taowen）](https://github.com/taowen)** · [原版 Android Change Resolution](https://github.com/taowen/android-change-resolution) · [MIT 许可证](LICENSE)
 
@@ -11,6 +11,10 @@
 1. 在 Root 管理器中为有线投屏助手单独授权，关闭其他绘制镜像模块。
 2. 连接一台横向 DP 显示器，使用系统镜像模式。需要改变输出时，先在外屏卡片读取并设置模式，按提示应用，再验证实际输出。
 3. 点击「同步第三方绘制窗口」并确认。悬浮窗、通知等私人信息也可能投出。开启后由独立的 Root 进程同步，应用的前台服务提供状态通知。拔线或进入扩展模式时暂停，恢复系统镜像时自动重连，包括连接其他兼容显示器。可在通知栏或应用内停止。建议允许通知。划掉后台后同步仍在运行，即使通知消失也可重新打开应用停止。重启设备后需手动开启。
+
+### 投屏声音
+
+点击「使用平板扬声器」后，独立的 Root 进程在 DP 连接且媒体仅路由到 HDMI 时切回平板。划掉应用后继续运行，重启设备后需重新开启。点击「恢复系统音频输出」可停止并交还系统选择。沿用 [Redmi-KPad2-DP 音频工具](https://github.com/jtlmlm5656/Redmi-KPad2-DP/tree/6d90838e65a24abcaee63a4e5a18cd0bffb3b02a/suite) 的 classes.dex，打包为 audio/route.dex。
 
 绘制功能默认关闭，使用 [Redmi-KPad2-DP 的 kpad_draw 和 draw.sh](https://github.com/jtlmlm5656/Redmi-KPad2-DP/tree/6d90838e65a24abcaee63a4e5a18cd0bffb3b02a/suite)。worker.sh 校验内置二进制的 SHA-256，按当前图层栈与屏幕尺寸启动镜像。仅 OS4.0.4.0.XAKCNXM 使用原项目的额外刷新调用。绘制同步本身不会解锁新时序。
 

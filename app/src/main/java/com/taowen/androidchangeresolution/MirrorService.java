@@ -33,11 +33,11 @@ public final class MirrorService extends Service {
 
     private final Runnable update = new Runnable() {
         @Override public void run() {
-            if (!Mirror.running()) {
+            if (!DpSession.MIRROR.running()) {
                 stopSelf();
                 return;
             }
-            String status = Mirror.status;
+            String status = DpSession.MIRROR.status;
             if (!status.equals(last)) {
                 getSystemService(NotificationManager.class).notify(ID, notice(status));
                 last = status;
@@ -48,8 +48,8 @@ public final class MirrorService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && "stop".equals(intent.getAction())) {
-            Mirror.init(this);
-            Mirror.stop();
+            DpSession.MIRROR.init(this);
+            DpSession.MIRROR.stop();
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -57,9 +57,9 @@ public final class MirrorService extends Service {
                 new NotificationChannel(CHANNEL, "后台绘制同步", NotificationManager.IMPORTANCE_LOW));
         startForeground(ID, notice("正在检查外屏…"));
         try {
-            Mirror.start(getApplicationContext());
+            DpSession.MIRROR.start(getApplicationContext());
         } catch (Exception e) {
-            Mirror.status = "启动失败，请检查应用存储和 Root 权限";
+            DpSession.MIRROR.status = "启动失败，请检查应用存储和 Root 权限";
             stopSelf();
             return START_NOT_STICKY;
         }

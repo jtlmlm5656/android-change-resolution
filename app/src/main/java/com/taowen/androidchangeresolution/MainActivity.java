@@ -53,7 +53,8 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Mirror.init(this);
+        DpSession.MIRROR.init(this);
+        DpSession.AUDIO.init(this);
         probe = new DisplayProbe(this, root);
         controller = new DisplayController(root, probe::readDrm);
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -66,7 +67,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         super.onStart();
         if (mirrorButton != null) {
             mirrorTick.run();
-            if (Mirror.running()) startForegroundService(new android.content.Intent(this, MirrorService.class));
+            if (DpSession.MIRROR.running()) startForegroundService(new android.content.Intent(this, MirrorService.class));
         }
         displayManager.registerDisplayListener(this, mainHandler);
     }
@@ -101,12 +102,16 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         refreshDisplays("屏幕已变化 " + displayId);
     }
 
+    private Button audioButton;
+    private TextView audioStatus;
     private Button mirrorButton;
     private TextView mirrorStatus;
     private final Runnable mirrorTick = new Runnable() {
         @Override public void run() {
-            mirrorButton.setText(Mirror.running() ? "停止同步绘制窗口" : "同步第三方绘制窗口");
-            mirrorStatus.setText(Mirror.status);
+            mirrorButton.setText(DpSession.MIRROR.running() ? "停止同步绘制窗口" : "同步第三方绘制窗口");
+            mirrorStatus.setText(DpSession.MIRROR.status);
+            audioButton.setText(DpSession.AUDIO.running() ? "恢复系统音频输出" : "使用平板扬声器");
+            audioStatus.setText(DpSession.AUDIO.status);
             mainHandler.postDelayed(this, 500);
         }
     };
@@ -190,6 +195,26 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             side.setLayoutParams(params);
         });
         if ("yili".equals(android.os.Build.DEVICE)) {
+            LinearLayout audio = card();
+            side.addView(audio);
+            audio.addView(text("投屏声音", 18, color(R.color.text_primary), true));
+            audioStatus = text("", 14, color(R.color.text_secondary), false);
+            audioStatus.setPadding(0, dp(8), 0, dp(8));
+            audio.addView(audioStatus);
+            audioButton = primaryButton("使用平板扬声器");
+            audio.addView(audioButton);
+            audioButton.setOnClickListener(v -> {
+                if (DpSession.AUDIO.running()) {
+                    DpSession.AUDIO.stop();
+                    refreshDisplays("正在恢复系统音频输出");
+                } else {
+                    runAction("正在切换音频…", () -> {
+                        DpSession.AUDIO.start(getApplicationContext());
+                        postUi(() -> refreshDisplays("已启动投屏音频检查"));
+                    });
+                }
+            });
+
             mirrorButton = primaryButton("同步第三方绘制窗口");
             mirrorStatus = text("", 14, color(R.color.text_secondary), false);
             LinearLayout mirror = card();
@@ -199,8 +224,8 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             mirror.addView(mirrorStatus);
             mirror.addView(mirrorButton);
             mirrorButton.setOnClickListener(v -> {
-                if (Mirror.running()) {
-                    Mirror.stop();
+                if (DpSession.MIRROR.running()) {
+                    DpSession.MIRROR.stop();
                     stopService(new android.content.Intent(this, MirrorService.class));
                     return;
                 }
