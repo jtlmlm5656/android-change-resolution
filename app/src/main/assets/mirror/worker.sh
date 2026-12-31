@@ -6,7 +6,8 @@ cleanup(){
  rm -f ./kpad_draw
  rmdir "$dir"
 }
-msg(){ echo "$*"; }
+msg(){ [ "$lastmsg" = "$*" ] || echo "$*"; lastmsg="$*"; }
+pause_draw(){ stop_draw; msg "$*"; sleep 2; }
 # Request one fresh composition after attaching or detaching the mirror.
 refresh(){
  [ "$(getprop ro.build.version.incremental)" = OS4.0.4.0.XAKCNXM ] || return 0
@@ -34,12 +35,12 @@ echo '99461982facdd715f03e3fe0e93307b452db0a86d87e5e9a68f66c019ea20da6  kpad_dra
 chmod 700 ./kpad_draw || exit 1
 active(){ [ -f "$flag" ] && [ -d "/proc/$owner" ]; }
 while active; do
- grep -qx connected /sys/class/drm/card0-DP-1/status || { msg 外屏未连接，已关闭; exit; }
+ grep -qx connected /sys/class/drm/card0-DP-1/status || { pause_draw 后台运行中，等待连接外屏; continue; }
  g=$(geometry)
- [ -n "$g" ] || { msg 请使用单个横向外屏; exit; }
+ [ -n "$g" ] || { pause_draw 等待单个横向外屏; continue; }
  set -- $g
-  stack=$(dumpsys display 2>/dev/null | awk -F= -v id="$1" '/^    mDisplayId=/{hit=($2==id)} hit && /^    mLayerStack=/{s=$2} hit && /^    mHasContent=/{if($2=="false")print s;hit=0}')
- case "$stack" in ''|0|*[!0-9]*) msg 请先切换为系统镜像模式; exit;; esac
+ stack=$(dumpsys display 2>/dev/null | awk -F= -v id="$1" '/^    mDisplayId=/{hit=($2==id)} hit && /^    mLayerStack=/{s=$2} hit && /^    mHasContent=/{if($2=="false")print s;hit=0}')
+ case "$stack" in ''|0|*[!0-9]*) pause_draw 等待系统镜像模式; continue;; esac
  if [ "$prev" != "$stack $g" ]; then
   stop_draw
   active || exit
@@ -49,7 +50,7 @@ while active; do
   sleep 0.3
   refresh
  fi
- kill -0 "$child" 2>/dev/null || { msg 镜像进程退出，请检查系统兼容性; exit; }
+ kill -0 "$child" 2>/dev/null || { pause_draw 镜像进程已退出，正在重试; continue; }
  msg 正在同步第三方绘制窗口
  sleep 1
 done

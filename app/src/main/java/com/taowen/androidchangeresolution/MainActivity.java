@@ -107,6 +107,23 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         }
     };
 
+    private void beginMirror() {
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != 0
+                && !getPreferences(0).getBoolean("askedNotification", false)) {
+            getPreferences(0).edit().putBoolean("askedNotification", true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 37);
+            return;
+        }
+        runAction("正在申请 Root…", () -> postUi(() ->
+                startForegroundService(new android.content.Intent(this, MirrorService.class))));
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(code, permissions, grants);
+        if (code == 37) beginMirror();
+    }
+
     private View createContentView() {
         ScrollView scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
@@ -179,17 +196,14 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             mirror.addView(mirrorButton);
             mirrorButton.setOnClickListener(v -> {
                 if (Mirror.running()) {
-                    Mirror.stop();
+                    stopService(new android.content.Intent(this, MirrorService.class));
                     return;
                 }
                 new AlertDialog.Builder(this)
                         .setTitle("同步第三方绘制窗口？")
-                        .setMessage("仅用于单个横向外屏的系统镜像。通知、悬浮窗等私人内容也可能投出。请先关闭其他绘制模块。断开外屏或应用进程结束后停止。")
+                        .setMessage("仅用于单个横向外屏的系统镜像。通知、悬浮窗等私人内容也可能投出。请先关闭其他绘制模块。切换应用后持续运行，重新连接外屏时自动恢复。可在通知栏或这里停止。")
                         .setNegativeButton("取消", null)
-                        .setPositiveButton("开启", (dialog, which) -> runAction("正在申请 Root…", () -> {
-                            Mirror.start(getApplicationContext());
-                            postUi(() -> refreshDisplays("已启动同步检查"));
-                        })).show();
+                        .setPositiveButton("开启", (dialog, which) -> beginMirror()).show();
             });
         }
 
