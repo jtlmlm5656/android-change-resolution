@@ -44,6 +44,8 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
     private DisplayController controller;
     private DisplayManager displayManager;
     private LinearLayout displayContainer;
+    private LinearLayout deviceContainer;
+    private final java.util.Set<Integer> expanded = new java.util.HashSet<>();
     private TextView statusView;
     private DisplayDiagnostics diagnostics = DisplayDiagnostics.notProbed();
     private DrmMode selected;
@@ -132,14 +134,49 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         refreshButton.setOnClickListener(v -> refreshDisplays("已刷新"));
         header.addView(refreshButton);
 
+        TextView credit = text("原作者 Tao Wen（@taowen）  ↗", 14, color(R.color.accent), true);
+        credit.setMinHeight(dp(44));
+        credit.setGravity(Gravity.CENTER_VERTICAL);
+        credit.setOnClickListener(v -> {
+            android.net.Uri url = android.net.Uri.parse("https://github.com/taowen/android-change-resolution");
+            try {
+                startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, url));
+            } catch (android.content.ActivityNotFoundException e) {
+                showMessage("原版项目", url.toString());
+            }
+        });
+        root.addView(credit);
+        root.addView(text("中文版与绘制同步适配  ·  jtlmlm5656", 13, color(R.color.text_secondary), false));
         statusView = text("", 13, color(R.color.text_secondary), false);
         statusView.setPadding(0, dp(8), 0, dp(12));
         root.addView(statusView);
+        LinearLayout content = new LinearLayout(this);
+        root.addView(content);
+        displayContainer = column();
+        LinearLayout side = column();
+        content.addView(displayContainer);
+        content.addView(side);
+        content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            boolean wide = r - l >= dp(720);
+            int orientation = wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL;
+            if (content.getTag() != null && content.getOrientation() == orientation) return;
+            content.setTag(true);
+            content.setOrientation(orientation);
+            int width = wide ? 0 : ViewGroup.LayoutParams.MATCH_PARENT;
+            displayContainer.setLayoutParams(new LinearLayout.LayoutParams(width, -2, wide ? 3 : 0));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(width, -2, wide ? 2 : 0);
+            params.setMarginStart(wide ? dp(16) : 0);
+            side.setLayoutParams(params);
+        });
         if ("yili".equals(android.os.Build.DEVICE)) {
             mirrorButton = primaryButton("同步第三方绘制窗口");
             mirrorStatus = text("", 14, color(R.color.text_secondary), false);
-            root.addView(mirrorButton);
-            root.addView(mirrorStatus);
+            LinearLayout mirror = card();
+            side.addView(mirror);
+            mirror.addView(text("绘制同步", 18, color(R.color.text_primary), true));
+            mirrorStatus.setPadding(0, dp(8), 0, dp(8));
+            mirror.addView(mirrorStatus);
+            mirror.addView(mirrorButton);
             mirrorButton.setOnClickListener(v -> {
                 if (Mirror.running()) {
                     Mirror.stop();
@@ -156,12 +193,8 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             });
         }
 
-        displayContainer = new LinearLayout(this);
-        displayContainer.setOrientation(LinearLayout.VERTICAL);
-        root.addView(displayContainer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
+        deviceContainer = column();
+        side.addView(deviceContainer);
         return scrollView;
     }
 
@@ -170,16 +203,31 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         statusView.setText(status + " · 屏幕数量 " + displays.length);
         displayContainer.removeAllViews();
 
+        deviceContainer.removeAllViews();
         for (Display display : displays) {
-            displayContainer.addView(createDisplayPanel(display));
+            LinearLayout target = display.getDisplayId() == Display.DEFAULT_DISPLAY
+                    ? deviceContainer : displayContainer;
+            target.addView(createDisplayPanel(display));
+        }
+        if (displayContainer.getChildCount() == 0) {
+            LinearLayout empty = card();
+            empty.addView(pill("有线投屏  ·  DP"));
+            TextView title = text("等待连接外屏", 24, color(R.color.text_primary), true);
+            title.setPadding(0, dp(24), 0, dp(8));
+            empty.addView(title);
+            empty.addView(text("用 USB-C 转 DP 线连接显示器，并选择对应的输入源。连接后可在这里选择分辨率和刷新率。", 15, color(R.color.text_secondary), false));
+            displayContainer.addView(empty);
         }
     }
 
-    private View createDisplayPanel(Display display) {
-        boolean external = display.getDisplayId() != Display.DEFAULT_DISPLAY;
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
 
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
+    private LinearLayout card() {
+        LinearLayout panel = column();
         panel.setPadding(dp(14), dp(12), dp(14), dp(14));
         panel.setBackground(panelBackground());
 
@@ -188,6 +236,13 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         panelParams.setMargins(0, 0, 0, dp(12));
         panel.setLayoutParams(panelParams);
+        return panel;
+    }
+
+    private View createDisplayPanel(Display display) {
+        int id = display.getDisplayId();
+        boolean external = id != Display.DEFAULT_DISPLAY;
+        LinearLayout panel = card();
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -201,40 +256,51 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
         TextView type = pill(external ? "外屏" : "内屏");
         titleRow.addView(type);
 
-        addKeyValue(panel, "屏幕编号", String.valueOf(display.getDisplayId()));
-        addOptionalDisplayValue(panel, "唯一标识", display, "getUniqueId");
-        addOptionalDisplayValue(panel, "地址", display, "getAddress");
-        addKeyValue(panel, "状态", stateName(display.getState()));
-        addKeyValue(panel, "旋转", rotationName(display.getRotation()));
-        addKeyValue(panel, "标志", flagsName(display.getFlags()));
-        addOptionalDisplayValue(panel, "所属应用", display, "getOwnerPackageName");
-        addOptionalDisplayValue(panel, "应用 UID", display, "getOwnerUid");
-        addKeyValue(panel, "有效", String.valueOf(display.isValid()));
+        Display.Mode current = display.getMode();
+        TextView output = text(current.getPhysicalWidth() + " × " + current.getPhysicalHeight()
+                + "   ·   " + formatRefresh(current.getRefreshRate()) + " Hz",
+                external ? 23 : 16, color(R.color.accent), true);
+        output.setPadding(0, dp(12), 0, dp(8));
+        panel.addView(output);
+        if (external) addModeControls(panel, display);
+
+        LinearLayout details = column();
+        Button more = compactButton(expanded.contains(id) ? "收起参数" : "查看屏幕参数");
+        panel.addView(more);
+        panel.addView(details);
+        details.setVisibility(expanded.contains(id) ? View.VISIBLE : View.GONE);
+        more.setOnClickListener(v -> {
+            boolean open = expanded.add(id);
+            if (!open) expanded.remove(id);
+            details.setVisibility(open ? View.VISIBLE : View.GONE);
+            more.setText(open ? "收起参数" : "查看屏幕参数");
+        });
+        addKeyValue(details, "模式", formatMode(current));
+        addKeyValue(details, "屏幕编号", String.valueOf(display.getDisplayId()));
+        addOptionalDisplayValue(details, "唯一标识", display, "getUniqueId");
+        addOptionalDisplayValue(details, "地址", display, "getAddress");
+        addKeyValue(details, "状态", stateName(display.getState()));
+        addKeyValue(details, "旋转", rotationName(display.getRotation()));
+        addKeyValue(details, "标志", flagsName(display.getFlags()));
+        addOptionalDisplayValue(details, "所属应用", display, "getOwnerPackageName");
+        addOptionalDisplayValue(details, "应用 UID", display, "getOwnerUid");
+        addKeyValue(details, "有效", String.valueOf(display.isValid()));
 
         DisplayMetrics metrics = new DisplayMetrics();
         display.getRealMetrics(metrics);
         if (external) {
-            addKeyValue(panel, "尺寸",
+            addKeyValue(details, "尺寸",
                     metrics.widthPixels + "x" + metrics.heightPixels +
                             " px, densityDpi=" + metrics.densityDpi +
                             ", density=" + formatFloat(metrics.density));
         } else {
-            addKeyValue(panel, "密度",
+            addKeyValue(details, "密度",
                     "densityDpi=" + metrics.densityDpi +
                             ", density=" + formatFloat(metrics.density));
         }
-        addKeyValue(panel, "DPI",
+        addKeyValue(details, "DPI",
                 "xdpi=" + formatFloat(metrics.xdpi) + ", ydpi=" + formatFloat(metrics.ydpi));
 
-        if (!external) {
-            return panel;
-        }
-
-        Display.Mode current = display.getMode();
-        addSectionLabel(panel, "当前模式");
-        addKeyValue(panel, "模式", formatMode(current));
-
-        addModeControls(panel, display);
         return panel;
     }
 
@@ -451,6 +517,9 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         params.setMargins(0, dp(6), 0, 0);
         button.setLayoutParams(params);
+        button.setMinHeight(dp(48));
+        button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(color(R.color.accent)));
+        button.setTextColor(Color.WHITE);
         return button;
     }
 

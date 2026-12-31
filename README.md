@@ -1,6 +1,10 @@
-# 有线投屏助手 1.1.0
+# 有线投屏助手 1.1.1
 
-基于 [taowen/android-change-resolution](https://github.com/taowen/android-change-resolution) 的中文版。包名为 `com.jtlmlm5656.androidchangeresolution`，可与上游版共存。下方原版下载链接指向上游，不含绘制同步功能。
+**原作者 [Tao Wen（@taowen）](https://github.com/taowen)** · [原版 Android Change Resolution](https://github.com/taowen/android-change-resolution) · [MIT 许可证](LICENSE)
+
+本分支由 [jtlmlm5656](https://github.com/jtlmlm5656) 维护，提供中文界面、平板双栏首页和 Redmi K Pad 2 第三方绘制窗口同步。原版的外屏模式读取、切换与还原功能来自 Tao Wen。
+
+包名为 `com.jtlmlm5656.androidchangeresolution`，可与上游版共存。下方原版下载链接指向上游，不含绘制同步功能。
 
 ## Redmi K Pad 2（yili）
 
