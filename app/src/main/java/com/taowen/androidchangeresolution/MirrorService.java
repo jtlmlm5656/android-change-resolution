@@ -48,6 +48,8 @@ public final class MirrorService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && "stop".equals(intent.getAction())) {
+            Mirror.init(this);
+            Mirror.stop();
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -63,12 +65,11 @@ public final class MirrorService extends Service {
         }
         handler.removeCallbacks(update);
         handler.post(update);
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override public void onDestroy() {
         handler.removeCallbacks(update);
-        if (Mirror.running()) Mirror.stop();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

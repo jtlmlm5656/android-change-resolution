@@ -53,6 +53,7 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Mirror.init(this);
         probe = new DisplayProbe(this, root);
         controller = new DisplayController(root, probe::readDrm);
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -63,7 +64,10 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
     @Override
     protected void onStart() {
         super.onStart();
-        if (mirrorButton != null) mirrorTick.run();
+        if (mirrorButton != null) {
+            mirrorTick.run();
+            if (Mirror.running()) startForegroundService(new android.content.Intent(this, MirrorService.class));
+        }
         displayManager.registerDisplayListener(this, mainHandler);
     }
 
@@ -196,12 +200,13 @@ public class MainActivity extends Activity implements DisplayManager.DisplayList
             mirror.addView(mirrorButton);
             mirrorButton.setOnClickListener(v -> {
                 if (Mirror.running()) {
+                    Mirror.stop();
                     stopService(new android.content.Intent(this, MirrorService.class));
                     return;
                 }
                 new AlertDialog.Builder(this)
                         .setTitle("同步第三方绘制窗口？")
-                        .setMessage("仅用于单个横向外屏的系统镜像。通知、悬浮窗等私人内容也可能投出。请先关闭其他绘制模块。切换应用后持续运行，重新连接外屏时自动恢复。可在通知栏或这里停止。")
+                        .setMessage("仅用于单个横向外屏的系统镜像。通知、悬浮窗等私人内容也可能投出。请先关闭其他绘制模块。划掉后台后 Root 同步仍会运行，外屏重连后自动恢复。通知消失时请重新打开本应用停止。重启设备后需重新开启。")
                         .setNegativeButton("取消", null)
                         .setPositiveButton("开启", (dialog, which) -> beginMirror()).show();
             });

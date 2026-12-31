@@ -1,4 +1,8 @@
 umask 077
+flag=$1
+state="$flag.state"
+[ -f "$flag" ] && [ -f "$state" ] || exit 1
+exec 8<>"$state" || exit 1
 dir=$(mktemp -d /data/local/tmp/kpad.XXXXXXXX) || exit 1
 cd "$dir" || exit 1
 cleanup(){
@@ -6,7 +10,14 @@ cleanup(){
  rm -f ./kpad_draw
  rmdir "$dir"
 }
-msg(){ [ "$lastmsg" = "$*" ] || echo "$*"; lastmsg="$*"; }
+msg(){
+ if [ "$lastmsg" != "$*" ] || [ "$ticks" -ge 5 ]; then
+  echo "$*" > /proc/self/fd/8 || exit 1
+  lastmsg="$*"
+  ticks=0
+ fi
+ ticks=$((ticks+1))
+}
 pause_draw(){ stop_draw; msg "$*"; sleep 2; }
 # Request one fresh composition after attaching or detaching the mirror.
 refresh(){
@@ -33,7 +44,8 @@ geometry(){
 cat "$flag" >./kpad_draw || exit 1
 echo '99461982facdd715f03e3fe0e93307b452db0a86d87e5e9a68f66c019ea20da6  kpad_draw' | sha256sum -c - >/dev/null || exit 1
 chmod 700 ./kpad_draw || exit 1
-active(){ [ -f "$flag" ] && [ -d "/proc/$owner" ]; }
+active(){ [ -f "$flag" ] && [ -f "$state" ]; }
+ticks=0
 while active; do
  grep -qx connected /sys/class/drm/card0-DP-1/status || { pause_draw 后台运行中，等待连接外屏; continue; }
  g=$(geometry)
@@ -44,7 +56,7 @@ while active; do
  if [ "$prev" != "$stack $g" ]; then
   stop_draw
   active || exit
-  ./kpad_draw "$stack" "$2" "$3" "$4" "$5" >/dev/null 2>&1 &
+  ./kpad_draw "$stack" "$2" "$3" "$4" "$5" 8>&- >/dev/null 2>&1 &
   child=$!
   prev="$stack $g"
   sleep 0.3
